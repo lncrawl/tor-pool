@@ -4,6 +4,31 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
+## [Unreleased]
+
+### Security
+
+- **An empty `ADMIN_PASSWORD=` in `.env` now generates a password, as documented.** `compose.yml` turned it back into `admin`, so copying `.env.example` and setting `AUTH_DISABLED=false` left the dashboard open to the obvious guess. **If you deploy that way, set a password or read the new one from the log.**
+- **The HTTP proxy limits the size of request headers.** One client could make it buffer without end.
+
+### Fixed
+
+- **Closing a dashboard tab can no longer crash the pool.** An event sent at that moment panicked and took every Tor process down with it.
+- **An instance whose repair fails is tried again**, with a stronger step each time. One failed command or stalled bootstrap used to leave it out of service.
+- **Restarts, resizes and repairs no longer trip over each other.** A retired instance could start again on ports that already belonged to its successor.
+- **An operator's restart or release takes effect at once** instead of waiting for a repair that is in backoff.
+- **Simultaneous first requests for a new session land on one instance** instead of several.
+- **A quarantined instance no longer keeps the sessions pinned to it.**
+- **The HTTP proxy survives servers that close idle connections**, answers `Expect: 100-continue`, and passes on responses that have no declared length. These gave a 502 or a hang.
+- **Exits are no longer blamed for what they did not do**: a client that aborts its upload, or a destination that times out.
+- **`docker stop` no longer waits for open dashboards**, and an API port that is already in use stops the boot instead of leaving a pool nobody can manage.
+
+### Changed
+
+- **Much less work per request.** Assigning a new session with a full table takes 5 µs instead of 1.2 ms, moving an instance's sessions takes 0.8 ms instead of 76 ms, and a proxied connection allocates a tenth of the memory.
+- **Restarting an instance that another action is already working on may answer `409`.**
+- **A session table that is full no longer evicts sessions with a request in flight** while an idle one is left.
+
 ## [0.4.0] - 2026-08-12
 
 ### Added
@@ -114,6 +139,7 @@ The first release with notes. The earlier `v0.0.x` tags were created automatical
 - Retired instances no longer leave their per-instance counters behind, a resize honours `SPAWN_STAGGER`, `POST /api/instances/{id}/drain` answers 404 for an instance that does not exist, and `?newnym=1` is accepted alongside `?newnym=true`.
 - Fixed data races on an instance's process handle during a restart, and on the NEWNYM cooldown timestamp.
 
+[Unreleased]: https://github.com/lncrawl/tor-pool/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/lncrawl/tor-pool/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lncrawl/tor-pool/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/lncrawl/tor-pool/compare/v0.1.0...v0.2.0

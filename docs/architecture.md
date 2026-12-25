@@ -188,8 +188,16 @@ Surviving a request clears probation.
 In a single-container topology the third rung is the strongest action available; there
 is no separate container to recreate. The ladder is honestly three rungs, not four.
 
-Separately, a watchdog restarts Tor processes that die on their own. The failure ladder
-would never notice: a dead instance takes no traffic and so records no failures.
+A rung that fails is not the end of it. If tor will not answer, will not start or stalls while
+connecting, the ladder moves up and tries again, and the instance stays out of service until
+one of them works.
+
+Separately, a watchdog restarts Tor processes that die on their own or stall while
+bootstrapping. The failure ladder would never notice: such an instance takes no traffic and so
+records no failures.
+
+Only one of these works on an instance at a time. An operator's restart or release takes over
+from a repair that is waiting out its backoff, rather than queueing behind it.
 
 ## State that is not persisted
 

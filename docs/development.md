@@ -18,7 +18,7 @@ it is also the only one worth testing in.
 ```bash
 gofmt -l .            # must print nothing
 go vet ./...
-go test ./...         # pure logic only — the real test is a running container
+go test ./...         # logic, and lifecycles against a fake tor; still run the container
 
 # golangci-lint via its image, so nothing is installed on the host
 docker run --rm -v "$PWD":/app -w /app golangci/golangci-lint golangci-lint run

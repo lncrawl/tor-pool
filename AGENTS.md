@@ -27,8 +27,8 @@ docker compose up -d --build && docker compose logs -f
 ```
 
 **There is no supported way to run this outside Docker.** `tor` is not expected on the host,
-so every runtime change is verified by rebuilding the container; `go test` covers pure logic
-only. Before considering a change done: the gate, golangci-lint, and a container run that
+so every runtime change is verified by rebuilding the container; `go test` covers logic, and
+process lifecycles against a fake tor (`internal/tortest`), never the Tor network. Before considering a change done: the gate, golangci-lint, and a container run that
 exercises whatever you touched. See [docs/development.md](docs/development.md).
 
 ## Layout
@@ -41,6 +41,7 @@ internal/tor/      torrc rendering, the control-port client, tor process supervi
 internal/pool/     instance state machine, session table, assignment, remediation ladder
 internal/proxy/    SOCKS5 and HTTP proxy listeners, byte relay with accounting
 internal/stats/    rolling time-series rings, Prometheus exposition
+internal/tortest/  a fake tor binary, for tests that need a real process to misbehave
 internal/server/   REST API, SSE stream, embedded dashboard assets
 web/               dashboard (Vite + React + AntD + Recharts)
 docker/            Dockerfile (node build → go build → alpine + tor)
@@ -197,6 +198,12 @@ isn't.
     rotation reaches whether it succeeded or not, so a rotation that fails against a wedged
     control port waits another `EXIT_TTL` instead of being retried every tick. Restarts reset
     it separately (`resetExitAge`) — they hand back an identity the clock was not measuring.
+23. **One job owns an instance at a time.** Remediation, the watchdog and an operator all restart
+    tor, and each used to undo the others' work. Take ownership through `internal/pool/state.go`;
+    a job that finds itself replaced stops with `ErrSuperseded` and changes nothing more.
+24. **A retired instance never starts again.** Its index and ports go to a successor, so a restart
+    that outlives the retirement would leave two processes on one block. `Close`, not `Stop`, is
+    what retires one, and the index stays reserved until its process has exited.
 
 ## Skills
 

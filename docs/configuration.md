@@ -106,6 +106,38 @@ mid-rotation unless there is nothing else to pin it to — the sequence is mark,
 then rotate, so requests arriving during a rotation are not handed an instance without
 circuits.
 
+## A port per instance
+
+A session is named by the proxy username, and some callers have no way to send one: Chrome
+refuses `--proxy-server` outright when the URL carries credentials, and Firefox offers no way
+to supply them either.
+
+Dropping the username is not the answer. An anonymous connection falls back to
+`DEFAULT_SESSION`, which keys by client IP — so a browser and the crawler reusing its
+work become two sessions on two instances, and therefore two exit relays. Whatever the
+browser earned is then replayed from an address that never earned it, which reads as the
+site refusing you rather than as a routing mistake.
+
+`SESSION_PORT_BASE` opens one listener per instance instead, each pinned to its own and
+taking no credentials. Ask the API which instance a session is on and it hands back the
+port to use:
+
+```console
+$ curl -s localhost:8080/api/sessions/my-session | jq '{instance, session_port}'
+{ "instance": 3, "session_port": 19603 }
+```
+
+Point the browser at `socks5://<host>:19603` and it shares an exit relay with everything
+else on `my-session`. Connections still route through the pool, so they are scored and
+attributed like any other; they are accounted under `instance-3` rather than under the
+session, since the session is the one thing this port is not choosing by.
+
+The ports have to be published as well when the caller is outside the container; a range
+covers a pool that is resized.
+
+Requires `AUTH_DISABLED`, and refuses to start otherwise — a credential-free port
+alongside listeners that demand a password would undo them silently.
+
 ## Scheduled rotation
 
 `EXIT_TTL` is how long an instance may hold one exit identity before the pool queues it for
