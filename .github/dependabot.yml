@@ -1,23 +1,41 @@
 version: 2
 
+# One pull request per ecosystem, not one per package: bumps that touch the same
+# lockfile conflict with each other as soon as the first is merged. Security updates
+# need a group of their own, as a group covers only version updates by default.
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      go:
+        patterns: ['*']
+      go-security:
+        applies-to: security-updates
+        patterns: ['*']
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ['*']
+      actions-security:
+        applies-to: security-updates
+        patterns: ['*']
 
   - package-ecosystem: docker
     directory: /docker
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      docker:
+        patterns: ['*']
+      docker-security:
+        applies-to: security-updates
+        patterns: ['*']
 
   # The dashboard's manifest arrives with the web/ package; dependabot skips
   # this entry harmlessly until then.
@@ -25,7 +43,12 @@ updates:
     directory: /web
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      web:
+        patterns: ['*']
+      web-security:
+        applies-to: security-updates
+        patterns: ['*']
 
   # requirements-docs.txt — the pinned mkdocs toolchain the docs workflow builds
   # with. Nothing here reaches the image.
@@ -33,4 +56,9 @@ updates:
     directory: /.github
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    groups:
+      docs:
+        patterns: ['*']
+      docs-security:
+        applies-to: security-updates
+        patterns: ['*']
