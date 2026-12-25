@@ -1,7 +1,7 @@
 package tor
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +23,14 @@ type LogFunc func(level, message string)
 // what produces a corrupt DataDirectory on the next start.
 const stopGrace = 10 * time.Second
 
+// logDrainGrace is how long after tor exits its log pipe may stay open. A
+// pluggable transport inherits the pipe and can outlive the tor that started it,
+// and waiting for it would leave a dead tor looking alive.
+const logDrainGrace = 2 * time.Second
+
+// ErrStopped means a process was stopped before it was ever launched.
+var ErrStopped = errors.New("tor: process was stopped before it started")
+
 // Process supervises one tor child process.
 //
 // Its zero value is unusable; construct with NewProcess. All methods are safe
@@ -35,6 +43,7 @@ type Process struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
 	done    chan struct{} // closed when the process has been reaped
+	stopped bool
 	exitErr error
 }
 
@@ -51,13 +60,21 @@ func NewProcess(binary string, cfg InstanceConfig, onLog LogFunc) *Process {
 func (p *Process) Config() InstanceConfig { return p.cfg }
 
 // Start writes the torrc and launches tor. It returns as soon as the process is
-// running; use WaitForControlPort to find out when it is usable.
-func (p *Process) Start(ctx context.Context) error {
+// running; use Connect to find out when it is usable.
+//
+// It takes no context: cancelling one would SIGKILL tor and skip the graceful
+// shutdown that keeps the DataDirectory intact. Stop owns termination.
+func (p *Process) Start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.cmd != nil {
 		return errors.New("tor: process already started")
+	}
+	if p.stopped {
+		// Stop came first. Launching now would leave a tor running that everyone
+		// who could have stopped it believes is already gone.
+		return ErrStopped
 	}
 
 	if err := os.MkdirAll(p.cfg.DataDirectory, 0o700); err != nil {
@@ -71,20 +88,17 @@ func (p *Process) Start(ctx context.Context) error {
 		return fmt.Errorf("write torrc: %w", err)
 	}
 
-	// Deliberately not exec.CommandContext: cancelling ctx would SIGKILL tor
-	// and skip the graceful shutdown that keeps the DataDirectory intact.
-	// Stop() owns termination.
 	cmd := exec.Command(p.binary, "-f", p.cfg.TorrcPath()) //nolint:gosec // binary comes from config, not user input
 	// A dedicated process group means Stop can signal tor without the signal
 	// leaking to torpool itself when it is PID 1.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("pipe stderr: %w", err)
-	}
-	// Tor logs everything to stderr; stdout stays quiet.
+	// Tor logs everything to stderr; stdout stays quiet. A writer rather than a
+	// pipe read here, so that reaping waits for the last lines: those say why it
+	// died.
+	cmd.Stderr = &logWriter{onLog: p.onLog}
 	cmd.Stdout = io.Discard
+	cmd.WaitDelay = logDrainGrace
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start tor: %w", err)
@@ -93,20 +107,43 @@ func (p *Process) Start(ctx context.Context) error {
 	p.cmd = cmd
 	p.done = make(chan struct{})
 
-	go p.pumpLogs(stderr)
 	go p.reap(cmd, p.done)
 
 	return nil
 }
 
-// pumpLogs forwards tor's stderr into the event log until the pipe closes.
-func (p *Process) pumpLogs(stderr io.ReadCloser) {
-	scanner := bufio.NewScanner(stderr)
-	// Tor bootstrap lines with a long SUMMARY can exceed the default 64KiB.
-	scanner.Buffer(make([]byte, 0, 4096), 256*1024)
-	for scanner.Scan() {
-		level, msg := splitTorLog(scanner.Text())
-		p.onLog(level, msg)
+// maxLogLine is the longest line kept whole. A longer one is reported in pieces
+// rather than refused: a reader that stops reading fills the pipe, and tor then
+// blocks on its next log line.
+const maxLogLine = 256 * 1024
+
+// logWriter splits what tor writes into lines and hands them to onLog.
+type logWriter struct {
+	onLog   LogFunc
+	partial []byte
+}
+
+func (w *logWriter) Write(b []byte) (int, error) {
+	n := len(b)
+	for {
+		line, rest, found := bytes.Cut(b, []byte{'\n'})
+		if !found {
+			w.partial = append(w.partial, b...)
+			if len(w.partial) >= maxLogLine {
+				w.emit(nil)
+			}
+			return n, nil
+		}
+		w.emit(line)
+		b = rest
+	}
+}
+
+func (w *logWriter) emit(rest []byte) {
+	line := string(append(w.partial, rest...))
+	w.partial = w.partial[:0]
+	if strings.TrimSpace(line) != "" {
+		w.onLog(splitTorLog(line))
 	}
 }
 
@@ -146,6 +183,27 @@ func (p *Process) Pid() int {
 	return p.cmd.Process.Pid
 }
 
+// whileRunning derives a context that also ends when the process does, for waits
+// that nothing but this process can satisfy.
+func (p *Process) whileRunning(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	done := p.done
+	p.mu.Unlock()
+	if done == nil {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // Wait blocks until the process exits and returns its exit error, if any.
 func (p *Process) Wait() error {
 	p.mu.Lock()
@@ -167,6 +225,7 @@ func (p *Process) Wait() error {
 // half-deleted directory, which fails in ways that look like network problems.
 func (p *Process) Stop() error {
 	p.mu.Lock()
+	p.stopped = true
 	cmd, done := p.cmd, p.done
 	p.mu.Unlock()
 

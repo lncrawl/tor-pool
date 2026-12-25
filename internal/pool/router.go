@@ -62,18 +62,22 @@ func (p *Pool) RecordTransportFailure(instance int, reason string) {
 func (p *Pool) SampleExit(instance int) {
 	now := time.Now()
 
-	p.sampleMu.Lock()
-	if last, ok := p.lastExitSample[instance]; ok && now.Sub(last) < exitSampleDebounce {
-		p.sampleMu.Unlock()
-		return
-	}
-	p.lastExitSample[instance] = now
-	p.sampleMu.Unlock()
-
 	inst, ok := p.fleet.Get(instance)
 	if !ok {
 		return
 	}
+
+	p.mu.Lock()
+	st := p.stateLocked(instance)
+	recent := now.Sub(st.lastExitSample) < exitSampleDebounce
+	if !recent {
+		st.lastExitSample = now
+	}
+	p.mu.Unlock()
+	if recent {
+		return
+	}
+
 	if _, err := inst.RefreshExitNode(); err != nil {
 		p.log.Debug("exit sample failed", "instance", instance, "error", err)
 	}

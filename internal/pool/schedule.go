@@ -13,7 +13,7 @@ import (
 // Much finer than any useful EXIT_TTL, because age is only half of what decides
 // a scheduled rotation: an instance that is due waits for its last session to
 // go, and this is how soon after that it rotates. Nothing here touches a control
-// port — the tick reads two maps and the session table — so the cadence costs
+// port — the tick reads bookkeeping and the session table — so the cadence costs
 // nothing.
 const rotateScheduleInterval = 15 * time.Second
 
@@ -101,14 +101,15 @@ func (p *Pool) nextScheduledRotation(candidates []int, sessions map[int]int, now
 		return 0, false
 	}
 
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	best, oldest := -1, time.Time{}
 	for _, index := range candidates {
-		since, seen := p.exitSince[index]
-		if !seen {
-			p.exitSince[index] = now
+		st := p.stateLocked(index)
+		since := st.exitSince
+		if since.IsZero() {
+			st.exitSince = now
 			continue
 		}
 		switch {
@@ -116,8 +117,8 @@ func (p *Pool) nextScheduledRotation(candidates []int, sessions map[int]int, now
 			sessions[index] > 0,
 			// Rotating already, or still inside the grace period that follows
 			// one: the identity being judged here is the one it is replacing.
-			p.rotating[index] > 0,
-			now.Before(p.quietUntil[index]):
+			st.rotating > 0,
+			now.Before(st.quietUntil):
 			continue
 		}
 		// Oldest first, so a queue that has built up behind a busy pool drains in
@@ -136,15 +137,15 @@ func (p *Pool) nextScheduledRotation(candidates []int, sessions map[int]int, now
 // back is not the one the clock was measuring, and leaving it running would
 // rotate a brand-new identity moments after it arrived.
 func (p *Pool) resetExitAge(instance int) {
-	p.healthMu.Lock()
-	p.exitSince[instance] = time.Now()
-	p.healthMu.Unlock()
+	p.mu.Lock()
+	p.stateLocked(instance).exitSince = time.Now()
+	p.mu.Unlock()
 }
 
 // sweepRunning reports whether a pool-wide rotation is in progress.
 func (p *Pool) sweepRunning() bool {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.sweeping
 }
 
@@ -161,12 +162,12 @@ func (p *Pool) RotationPending() map[int]bool {
 	}
 	now := time.Now()
 
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-	out := make(map[int]bool, len(p.exitSince))
-	for index, since := range p.exitSince {
-		if now.Sub(since) >= ttl && p.rotating[index] == 0 {
+	out := make(map[int]bool, len(p.states))
+	for index, st := range p.states {
+		if !st.exitSince.IsZero() && now.Sub(st.exitSince) >= ttl && st.rotating == 0 {
 			out[index] = true
 		}
 	}

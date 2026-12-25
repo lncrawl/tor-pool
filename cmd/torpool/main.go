@@ -127,12 +127,22 @@ func run() error {
 		Addr:              net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.APIPort)),
 		Handler:           server.New(p, credentials, &cfg, version, log).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Shutdown waits for requests to end and an open dashboard's stream never
+		// does, so each one spent the whole grace period while the tors, which stop
+		// afterwards, needed what was left of docker's.
+		BaseContext: func(net.Listener) context.Context { return ctx },
 		// No write timeout: /api/stream is a long-lived SSE connection and any
 		// deadline here would sever the dashboard on a fixed interval.
 	}
+	// Bound here so that a port already in use stops the boot, like the proxy ports
+	// do, rather than leaving a pool nobody can manage or health-check.
+	ln, err := net.Listen("tcp", api.Addr)
+	if err != nil {
+		return fmt.Errorf("listen api on %s: %w", api.Addr, err)
+	}
 	go func() {
 		log.Info("api listening", "addr", api.Addr)
-		if err := api.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := api.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("api server", "error", err)
 		}
 	}()
@@ -145,6 +155,10 @@ func run() error {
 	}()
 
 	if err := fleet.Start(ctx); err != nil {
+		if ctx.Err() != nil {
+			log.Info("shutdown signal received before the pool was ready")
+			return nil
+		}
 		return fmt.Errorf("start pool: %w", err)
 	}
 	log.Info("pool is ready", "ready", fleet.ReadyCount(), "size", fleet.Size())

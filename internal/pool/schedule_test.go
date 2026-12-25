@@ -9,9 +9,9 @@ import (
 // by simply running for EXIT_TTL.
 func ageExit(t *testing.T, p *Pool, instance int, age time.Duration) {
 	t.Helper()
-	p.healthMu.Lock()
-	p.exitSince[instance] = time.Now().Add(-age)
-	p.healthMu.Unlock()
+	p.mu.Lock()
+	p.stateLocked(instance).exitSince = time.Now().Add(-age)
+	p.mu.Unlock()
 }
 
 func TestScheduledRotationStartsTheClockOnFirstSight(t *testing.T) {

@@ -72,6 +72,12 @@ const handshakeTimeout = 30 * time.Second
 // the query inside the connection's lifetime.
 const exitSampleDelay = 250 * time.Millisecond
 
+// The bounds on how long a listener pauses after a failed accept.
+const (
+	minAcceptPause = 5 * time.Millisecond
+	maxAcceptPause = time.Second
+)
+
 // Server owns the client-facing listeners.
 type Server struct {
 	cfg    *config.Config
@@ -168,20 +174,37 @@ func (s *Server) serve(ctx context.Context, name, addr string, handle func(conte
 		_ = ln.Close()
 	}()
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-					return
-				}
-				s.log.Warn("accept failed", "protocol", name, "error", err)
-				continue
-			}
-			go handle(ctx, conn)
-		}
-	}()
+	go s.accept(ctx, name, ln, handle)
 	return nil
+}
+
+// accept hands each connection to its own goroutine until the listener closes.
+//
+// A failed accept is retried after a growing pause. The usual cause is running
+// out of file descriptors, which fails again instantly for as long as it lasts,
+// so retrying at once spends a core and floods the log exactly when the pool is
+// busiest.
+func (s *Server) accept(ctx context.Context, name string, ln net.Listener, handle func(context.Context, net.Conn)) {
+	var pause time.Duration
+	for {
+		conn, err := ln.Accept()
+		if err == nil {
+			pause = 0
+			go handle(ctx, conn)
+			continue
+		}
+		if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			return
+		}
+
+		pause = min(max(2*pause, minAcceptPause), maxAcceptPause)
+		s.log.Warn("accept failed", "protocol", name, "error", err, "retry_in", pause)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+	}
 }
 
 // Close stops every listener. In-flight connections finish on their own.
@@ -230,10 +253,18 @@ func (s *Server) handleSocks(ctx context.Context, client net.Conn) {
 		return
 	}
 
+	s.forwardSocks(ctx, client, key, instance, socksAddr, req.target)
+}
+
+// forwardSocks dials the target through an instance, answers the client's CONNECT
+// with how that went, and relays until either side is done.
+func (s *Server) forwardSocks(
+	ctx context.Context, client net.Conn, key string, instance int, socksAddr string, t target,
+) {
 	dialStart := time.Now()
-	upstream, err := dialThroughInstance(ctx, socksAddr, req.target)
+	upstream, err := dialThroughInstance(ctx, socksAddr, t)
 	if err != nil {
-		s.reportDialFailure(instance, key, req.target, err)
+		s.reportDialFailure(instance, key, t, err)
 		writeSocksReply(client, dialFailureReply(err))
 		return
 	}
@@ -241,8 +272,8 @@ func (s *Server) handleSocks(ctx context.Context, client net.Conn) {
 	defer func() { _ = upstream.Close() }()
 
 	writeSocksReply(client, replySuccess)
-	s.sampleExitSoon(ctx, instance)
-	s.finish(key, instance, req.target, latency, relay(client, upstream))
+	s.sampleExitSoon(instance)
+	s.finish(key, instance, t, latency, relay(client, upstream))
 }
 
 // handlePinnedSocks serves a session port: the instance is decided by which
@@ -280,33 +311,13 @@ func (s *Server) handlePinnedSocks(ctx context.Context, client net.Conn, instanc
 	// into the statistics of whichever session happens to share the instance.
 	key := fmt.Sprintf("instance-%d", instance)
 
-	dialStart := time.Now()
-	upstream, err := dialThroughInstance(ctx, socksAddr, req.target)
-	if err != nil {
-		s.reportDialFailure(instance, key, req.target, err)
-		writeSocksReply(client, dialFailureReply(err))
-		return
-	}
-	latency := time.Since(dialStart)
-	defer func() { _ = upstream.Close() }()
-
-	writeSocksReply(client, replySuccess)
-	s.sampleExitSoon(ctx, instance)
-	s.finish(key, instance, req.target, latency, relay(client, upstream))
+	s.forwardSocks(ctx, client, key, instance, socksAddr, req.target)
 }
 
 // sampleExitSoon schedules an exit-relay sample inside this connection's
 // lifetime. The pool debounces, so a burst of connections costs one query.
-func (s *Server) sampleExitSoon(ctx context.Context, instance int) {
-	go func() {
-		timer := time.NewTimer(exitSampleDelay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-			s.router.SampleExit(instance)
-		}
-	}()
+func (s *Server) sampleExitSoon(instance int) {
+	time.AfterFunc(exitSampleDelay, func() { s.router.SampleExit(instance) })
 }
 
 // sessionKey resolves the key a connection is pinned by.

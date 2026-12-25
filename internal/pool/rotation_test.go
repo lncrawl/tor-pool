@@ -50,9 +50,9 @@ func TestFailuresDuringRotationAreNotScored(t *testing.T) {
 
 	// Once the window has passed, failures count again — a genuinely broken
 	// instance must still be caught.
-	p.healthMu.Lock()
-	p.quietUntil[0] = time.Now().Add(-time.Second)
-	p.healthMu.Unlock()
+	p.mu.Lock()
+	p.stateLocked(0).quietUntil = time.Now().Add(-time.Second)
+	p.mu.Unlock()
 	for range p.cfg.QuarantineConsecutive {
 		p.RecordFailure(0, SourceTransport, KindTransport, "genuinely broken")
 	}
@@ -70,12 +70,12 @@ func TestRotationsDoNotStack(t *testing.T) {
 	if p.beginRotationExclusive(3) {
 		t.Error("a second rotation must not stack another cooldown wait onto the first")
 	}
-	if !p.isRotating(3) {
+	if p.stateLocked(3).rotating == 0 {
 		t.Error("the instance should read as rotating")
 	}
 
 	p.endRotation(3)
-	if p.isRotating(3) {
+	if p.stateLocked(3).rotating > 0 {
 		t.Error("the mark should be cleared")
 	}
 	if !p.rotationWindow(3, time.Now()) {

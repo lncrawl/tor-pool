@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/lncrawl/tor-pool/internal/stats"
@@ -72,108 +73,136 @@ func (p *Pool) RecordSuccess(instance int) {
 	h.clearProbation()
 }
 
-// startRemediation launches the ladder for an instance, unless one is already
-// running.
+// startRemediation launches the ladder for an instance, unless something is
+// already working on it.
 func (p *Pool) startRemediation(instance int) {
-	p.healthMu.Lock()
-	if p.remediating[instance] {
-		p.healthMu.Unlock()
+	ctx, j, finish, ok := p.beginJob(instance)
+	if !ok {
 		return
 	}
-	p.remediating[instance] = true
-	p.healthMu.Unlock()
-
 	go func() {
-		defer func() {
-			p.healthMu.Lock()
-			delete(p.remediating, instance)
-			p.healthMu.Unlock()
-		}()
-		p.remediate(p.poolCtx(), instance)
+		defer finish()
+		p.remediate(ctx, j, instance)
 	}()
 }
 
-// poolCtx returns the context every lifecycle operation runs under.
-//
-// It is the pool's own lifetime, never a request's. A restart, a resize or a
-// NEWNYM outlives the HTTP call that asked for it: tying them to the request
-// means the work is cancelled the moment the response is written, which
-// silently leaves instances half-started or tor stopped and not restarted.
-func (p *Pool) poolCtx() context.Context {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
-	if p.ctx != nil {
-		return p.ctx
-	}
-	return context.Background()
-}
-
-// remediate applies one rung of the ladder to an instance and returns it to
+// remediate climbs the ladder until a rung works, then returns the instance to
 // service on probation.
-func (p *Pool) remediate(ctx context.Context, instance int) {
+//
+// It does not stop at a rung that fails. A quarantined instance takes no traffic,
+// so it reports no failures, and nothing else would ever come back for it: the
+// pool would run one short from then on, with a healthy-looking process.
+func (p *Pool) remediate(ctx context.Context, j *job, instance int) {
 	inst, ok := p.fleet.Get(instance)
 	if !ok {
 		return
 	}
 
 	h := p.healthFor(instance)
-	rung, delay := h.nextRung(time.Now(), p.policy())
+	log := p.log.With("instance", instance)
+	for {
+		rung, delay := h.nextRung(time.Now(), p.policy())
+		p.events.Instance(stats.EventRemediation, instance,
+			"remediating with "+rung.String(), "")
+		if delay > 0 {
+			log.Warn("instance keeps failing, backing off", "rung", rung.String(), "delay", delay)
+			if !p.waitBackoff(ctx, j, delay) {
+				return
+			}
+		}
 
-	log := p.log.With("instance", instance, "rung", rung.String())
-	p.events.Instance(stats.EventRemediation, instance,
-		"remediating with "+rung.String(), "")
-	if delay > 0 {
-		log.Warn("instance keeps failing, backing off", "delay", delay)
-		select {
-		case <-ctx.Done():
+		err := p.applyRung(ctx, inst, rung)
+		if ctx.Err() != nil || errors.Is(err, tor.ErrInstanceClosed) {
 			return
-		case <-time.After(delay):
+		}
+		if err == nil {
+			h.remediated(time.Now())
+			log.Info("instance back in service on probation", "rung", rung.String())
+			p.events.Instance(stats.EventRemediation, instance,
+				"back in service on probation after "+rung.String(), "")
+			return
+		}
+		log.Error("remediation failed, escalating", "rung", rung.String(), "error", err)
+		if !p.waitBackoff(ctx, j, failedRungPause) {
+			return
 		}
 	}
+}
 
-	// Both rungs destroy the circuits any in-flight request is using, so the
-	// instance spends the rung inside a rotation window and is not blamed for the
+// failedRungPause separates one rung failing from the next one starting. The
+// ladder's own backoff only begins at its last rung and may be configured to
+// nothing, and a rung can fail instantly.
+const failedRungPause = time.Second
+
+// applyRung does what one step of the ladder calls for.
+func (p *Pool) applyRung(ctx context.Context, inst *tor.Instance, rung Rung) error {
+	log := p.log.With("instance", inst.Index(), "rung", rung.String())
+
+	// Both kinds of rung destroy the circuits any in-flight request is using, so
+	// the instance spends it inside a rotation window and is not blamed for the
 	// failures that follow from it.
-	p.beginRotation(instance)
-	previousExit := inst.ExitNode().Fingerprint
+	p.beginRotation(inst.Index())
+	defer p.endRotation(inst.Index())
 
-	var err error
-	switch rung {
-	case RungNewnym:
+	if rung == RungNewnym {
 		// Cheap and enough when only the exit IP was blocked. Waits out tor's
 		// cooldown internally.
 		log.Info("requesting a new circuit")
-		if p.cfg.PinExitRelay {
-			err = inst.UnpinExit(ctx, previousExit)
-		}
-		if err == nil {
-			err = inst.Newnym(ctx)
-		}
-	case RungRestart, RungBackoff:
-		// A wipe discards guards and cached consensus, which is the difference
-		// between a new exit and a genuinely new identity.
-		log.Warn("restarting tor with wiped state")
-		err = inst.Restart(ctx, true)
-	}
-	p.endRotation(instance)
-
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		log.Error("remediation failed", "error", err)
-		// Leave it quarantined; the next failure or operator action escalates.
-		return
+		return p.finishRotation(ctx, inst)
 	}
 
-	// The exit relay is stale after either rung, and tor needs a moment to build
-	// the circuit that replaces it.
+	// A wipe discards guards and cached consensus, which is the difference
+	// between a new exit and a genuinely new identity.
+	log.Warn("restarting tor with wiped state")
+	if err := p.relaunch(ctx, inst, true); err != nil {
+		return err
+	}
+	// The exit relay is stale after a restart, and tor needs a moment to build the
+	// circuit that replaces it.
 	p.settleExit(ctx, inst)
+	return nil
+}
 
-	h.remediated(time.Now())
-	log.Info("instance back in service on probation")
-	p.events.Instance(stats.EventRemediation, instance,
-		"back in service on probation after "+rung.String(), "")
+// errBootstrapStalled means a relaunch was abandoned because tor stopped making
+// progress.
+var errBootstrapStalled = errors.New("bootstrap stalled")
+
+// stallCheckInterval is how often a relaunch is checked for progress.
+const stallCheckInterval = time.Second
+
+// relaunch restarts an instance, giving up if its bootstrap stalls.
+//
+// Whoever restarts an instance has to watch it: the supervisor leaves one alone
+// while an operation owns it, so a relaunch that stalled used to hold its
+// instance, waiting, for good.
+func (p *Pool) relaunch(ctx context.Context, inst *tor.Instance, wipe bool) error {
+	began := time.Now()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	go func() {
+		ticker := time.NewTicker(stallCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				// Until this launch begins, the progress on record is the last one's.
+				if _, since := inst.BootstrapProgress(); since.After(began) && p.bootstrapStalled(inst, now) {
+					cancel(errBootstrapStalled)
+					return
+				}
+			}
+		}
+	}()
+
+	err := inst.Restart(ctx, wipe)
+	if err != nil && errors.Is(context.Cause(ctx), errBootstrapStalled) {
+		pct, _ := inst.BootstrapProgress()
+		return fmt.Errorf("%w at %d%%", errBootstrapStalled, pct)
+	}
+	return err
 }
 
 // superviseProcesses recovers the two ways an instance drops out of the pool
@@ -184,7 +213,7 @@ func (p *Pool) remediate(ctx context.Context, instance int) {
 // worse: the process is alive, so nothing looks wrong, and it never becomes ready.
 // The failure ladder catches neither, because an instance that takes no traffic
 // records no failures.
-func (p *Pool) superviseProcesses(ctx context.Context) {
+func (p *Pool) superviseProcesses() {
 	now := time.Now()
 	for _, inst := range p.fleet.Instances() {
 		var reason string
@@ -196,12 +225,16 @@ func (p *Pool) superviseProcesses(ctx context.Context) {
 		case p.bootstrapStalled(inst, now):
 			pct, _ := inst.BootstrapProgress()
 			reason = fmt.Sprintf("bootstrap stalled at %d%%", pct)
+		case inst.Running() && !inst.Starting():
+			// A launch that was given up on. The process lives, but nothing is left
+			// waiting for it to become ready.
+			reason = "bootstrap was abandoned"
 		default:
 			// Starting normally, or already being restarted.
 			continue
 		}
 
-		p.restartUnhealthy(ctx, inst, reason)
+		p.restartUnhealthy(inst, reason)
 	}
 }
 
@@ -221,19 +254,19 @@ func (p *Pool) bootstrapStalled(inst *tor.Instance, now time.Time) bool {
 
 // restartUnhealthy relaunches an instance in the background, wiping its state
 // only once keeping it has already been tried.
-func (p *Pool) restartUnhealthy(ctx context.Context, inst *tor.Instance, reason string) {
+func (p *Pool) restartUnhealthy(inst *tor.Instance, reason string) {
 	index := inst.Index()
 
-	p.healthMu.Lock()
-	if p.remediating[index] {
+	ctx, _, finish, ok := p.beginJob(index)
+	if !ok {
 		// A restart is already under way; the process is down on purpose.
-		p.healthMu.Unlock()
 		return
 	}
-	p.remediating[index] = true
-	p.startAttempts[index]++
-	attempt := p.startAttempts[index]
-	p.healthMu.Unlock()
+	p.mu.Lock()
+	st := p.stateLocked(index)
+	st.startAttempts++
+	attempt := st.startAttempts
+	p.mu.Unlock()
 
 	// The first attempt keeps the state directory: the process died unexpectedly
 	// rather than being judged bad, so its guards and cached consensus are still
@@ -249,22 +282,18 @@ func (p *Pool) restartUnhealthy(ctx context.Context, inst *tor.Instance, reason 
 	p.sessions.unpinInstance(index)
 
 	go func() {
-		defer func() {
-			p.healthMu.Lock()
-			delete(p.remediating, index)
-			p.healthMu.Unlock()
-		}()
+		defer finish()
 
-		if err := inst.Restart(ctx, wipe); err != nil {
-			if !errors.Is(err, context.Canceled) {
+		if err := p.relaunch(ctx, inst, wipe); err != nil {
+			if ctx.Err() == nil && !errors.Is(err, tor.ErrInstanceClosed) {
 				p.log.Error("restart failed", "instance", index, "error", err)
 			}
 			return
 		}
 
-		p.healthMu.Lock()
-		delete(p.startAttempts, index)
-		p.healthMu.Unlock()
+		p.mu.Lock()
+		st.startAttempts = 0
+		p.mu.Unlock()
 
 		p.resetExitAge(index)
 		p.healthFor(index).release()
@@ -284,6 +313,7 @@ func (p *Pool) QuarantineInstance(instance int) bool {
 	if _, ok := p.fleet.Get(instance); !ok {
 		return false
 	}
+	p.cancelBackoff(instance)
 	p.healthFor(instance).quarantine(time.Now())
 	moved := p.sessions.unpinInstance(instance)
 	p.log.Info("instance quarantined by request", "instance", instance, "sessions_moved", moved)
@@ -296,6 +326,7 @@ func (p *Pool) ReleaseInstance(instance int) bool {
 	if _, ok := p.fleet.Get(instance); !ok {
 		return false
 	}
+	p.cancelBackoff(instance)
 	p.healthFor(instance).release()
 	p.log.Info("instance released", "instance", instance)
 	p.events.Instance(stats.EventQuarantine, instance, "released back into rotation", "")
@@ -424,21 +455,26 @@ func (p *Pool) RestartInstance(instance int, wipe bool) error {
 		return ErrNoSuchInstance
 	}
 
+	ctx, finish := p.takeOver(instance)
+	defer finish()
+
 	h := p.healthFor(instance)
 	h.markStarting()
 	p.sessions.unpinInstance(instance)
 
-	if err := inst.Restart(p.poolCtx(), wipe); err != nil {
+	if err := p.relaunch(ctx, inst, wipe); err != nil {
+		switch {
+		case errors.Is(err, tor.ErrInstanceClosed):
+			return ErrNoSuchInstance
+		case ctx.Err() != nil && p.poolCtx().Err() == nil:
+			return ErrSuperseded
+		}
 		return err
 	}
 	p.resetExitAge(instance)
 	h.release()
 	p.log.Info("instance restarted", "instance", instance, "wiped", wipe)
-	detail := "state kept"
-	if wipe {
-		detail = "state wiped"
-	}
-	p.events.Instance(stats.EventRestart, instance, "restarted by request", detail)
+	p.events.Instance(stats.EventRestart, instance, "restarted by request", detailForWipe(wipe))
 	return nil
 }
 
@@ -456,20 +492,20 @@ func (p *Pool) RestartInstance(instance int, wipe bool) error {
 func (p *Pool) RotateAll() (queued int, alreadyRunning bool) {
 	instances := p.fleet.Instances()
 
-	p.healthMu.Lock()
+	p.mu.Lock()
 	if p.sweeping {
-		p.healthMu.Unlock()
+		p.mu.Unlock()
 		return 0, true
 	}
 	p.sweeping = true
-	p.healthMu.Unlock()
+	p.mu.Unlock()
 
 	ctx := p.poolCtx()
 	go func() {
 		defer func() {
-			p.healthMu.Lock()
+			p.mu.Lock()
 			p.sweeping = false
-			p.healthMu.Unlock()
+			p.mu.Unlock()
 		}()
 
 		for _, inst := range instances {
@@ -505,6 +541,9 @@ func (p *Pool) Resize(size int) error {
 		return err
 	}
 
+	p.resizing.Lock()
+	defer p.resizing.Unlock()
+
 	// New instances take tens of seconds to bootstrap, far longer than the
 	// request that asked for them.
 	ctx := p.poolCtx()
@@ -522,7 +561,7 @@ func (p *Pool) Resize(size int) error {
 				case <-time.After(p.cfg.SpawnStagger):
 				}
 			}
-			if _, err := p.fleet.Add(ctx, nil); err != nil {
+			if _, err := p.fleet.Add(ctx); err != nil {
 				return err
 			}
 		}
@@ -531,18 +570,34 @@ func (p *Pool) Resize(size int) error {
 			Message: fmt.Sprintf("pool grown from %d to %d", current, size)})
 
 	case size < current:
-		instances := p.fleet.Instances()
-		for _, inst := range instances[size:] {
-			index := inst.Index()
-			p.sessions.unpinInstance(index)
-			if err := p.fleet.Remove(index); err != nil {
-				return err
-			}
-			p.forgetInstance(index)
+		if err := p.retire(p.fleet.Instances()[size:]); err != nil {
+			return err
 		}
 		p.log.Info("pool shrunk", "from", current, "to", size)
 		p.events.Add(stats.Event{Type: stats.EventResize,
 			Message: fmt.Sprintf("pool shrunk from %d to %d", current, size)})
 	}
 	return nil
+}
+
+// retire removes instances from the pool, all at once because each waits for its
+// tor to shut down cleanly.
+func (p *Pool) retire(instances []*tor.Instance) error {
+	var (
+		wg   sync.WaitGroup
+		errs = make([]error, len(instances))
+	)
+	for n, inst := range instances {
+		wg.Go(func() {
+			index := inst.Index()
+			p.cancelJob(index)
+			errs[n] = p.fleet.Remove(index)
+			// Last: until the fleet lets go of it, a request can still be routed
+			// there and pin a session to it.
+			p.sessions.unpinInstance(index)
+			p.forgetInstance(index)
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }

@@ -86,15 +86,17 @@ func Dial(ctx context.Context, addr string) (*Control, error) {
 	return &Control{conn: conn, r: bufio.NewReader(conn)}, nil
 }
 
-// Close releases the connection.
+// Close releases the connection. It is the one other method that is safe while a
+// command is in flight, and it makes that command fail.
+//
+// Nothing else is touched, because stopping an instance closes this out from under
+// whatever is using it: clearing the connection here instead left a rotation in
+// progress dereferencing nil, which takes the whole process down.
 func (c *Control) Close() error {
 	if c.conn == nil {
 		return nil
 	}
-	err := c.conn.Close()
-	c.conn = nil
-	c.authenticated = false
-	return err
+	return c.conn.Close()
 }
 
 // AuthenticateCookie authenticates with the contents of tor's control auth

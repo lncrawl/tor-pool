@@ -6,6 +6,8 @@
 package stats
 
 import (
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -45,9 +47,43 @@ type bucket struct {
 	bytesDown int64
 	routable  int
 	// latencies holds connect times in milliseconds for this bucket. Kept raw
-	// so percentiles are exact within the bucket rather than an average of
-	// averages.
+	// so percentiles describe the bucket itself rather than an average of
+	// averages, and sampled past maxLatencies so a busy minute cannot make them
+	// grow with traffic.
 	latencies []float64
+	// timed is how many connect times the bucket has seen, sampled or not.
+	timed int
+}
+
+// maxLatencies is how many connect times one bucket keeps. Percentiles are exact
+// below it and estimated from a uniform sample above it.
+const maxLatencies = 1024
+
+// addLatency records a connect time by reservoir sampling: every one seen has the
+// same chance of being kept, so the sample stays representative of the bucket.
+func (b *bucket) addLatency(ms float64) {
+	b.timed++
+	if len(b.latencies) < maxLatencies {
+		b.latencies = append(b.latencies, ms)
+		return
+	}
+	if i := rand.IntN(b.timed); i < maxLatencies {
+		b.latencies[i] = ms
+	}
+}
+
+func (b *bucket) sample() Sample {
+	p50, p95 := percentiles(b.latencies)
+	return Sample{
+		At:         b.at,
+		Requests:   b.requests,
+		Failures:   b.failures,
+		BytesUp:    b.bytesUp,
+		BytesDown:  b.bytesDown,
+		Routable:   b.routable,
+		LatencyP50: p50,
+		LatencyP95: p95,
+	}
 }
 
 func (b *bucket) reset(at time.Time) {
@@ -114,17 +150,7 @@ func (r *ring) series() []Sample {
 		if b.at.IsZero() {
 			continue
 		}
-		p50, p95 := percentiles(b.latencies)
-		out = append(out, Sample{
-			At:         b.at,
-			Requests:   b.requests,
-			Failures:   b.failures,
-			BytesUp:    b.bytesUp,
-			BytesDown:  b.bytesDown,
-			Routable:   b.routable,
-			LatencyP50: p50,
-			LatencyP95: p95,
-		})
+		out = append(out, b.sample())
 	}
 	return out
 }
@@ -137,7 +163,7 @@ func percentiles(values []float64) (p50, p95 float64) {
 	if len(values) == 0 {
 		return 0, 0
 	}
-	sortFloats(values)
+	slices.Sort(values)
 	return quantile(values, 0.50), quantile(values, 0.95)
 }
 
@@ -150,16 +176,6 @@ func quantile(sorted []float64, q float64) float64 {
 		idx = len(sorted) - 1
 	}
 	return sorted[idx]
-}
-
-// sortFloats is an insertion sort: buckets hold at most a second or a minute of
-// samples, where this beats the overhead of sort.Slice's reflection.
-func sortFloats(v []float64) {
-	for i := 1; i < len(v); i++ {
-		for j := i; j > 0 && v[j-1] > v[j]; j-- {
-			v[j-1], v[j] = v[j], v[j-1]
-		}
-	}
 }
 
 // Collector accumulates pool-wide and per-instance activity.
@@ -222,7 +238,7 @@ func (c *Collector) RecordRequest(instance int, bytesUp, bytesDown int64, latenc
 			b.failures++
 		}
 		if latency > 0 {
-			b.latencies = append(b.latencies, ms)
+			b.addLatency(ms)
 		}
 	}
 
@@ -307,9 +323,11 @@ func (c *Collector) Recent() Sample {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	series := c.fine.series()
-	if len(series) == 0 {
+	// Only the newest bucket: every open dashboard asks for this once a second,
+	// while requests wait on the same lock to be counted.
+	newest := &c.fine.buckets[c.fine.head]
+	if newest.at.IsZero() {
 		return Sample{At: time.Now()}
 	}
-	return series[len(series)-1]
+	return newest.sample()
 }

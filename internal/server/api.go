@@ -364,7 +364,7 @@ func (s *Server) instanceAction(act func(*http.Request, int) error) http.Handler
 			switch {
 			case errors.Is(err, errNoSuchInstance):
 				status = http.StatusNotFound
-			case errors.Is(err, pool.ErrInstanceNotReady):
+			case errors.Is(err, pool.ErrInstanceNotReady), errors.Is(err, pool.ErrSuperseded):
 				// The request is well formed and the instance exists; it is the
 				// state that makes the action impossible, and it will not be
 				// impossible for long.

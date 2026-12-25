@@ -62,25 +62,30 @@ func tryConnect(ctx context.Context, cfg InstanceConfig) (*Control, error) {
 // intermediate progress through onProgress (which may be nil).
 //
 // Progress is not monotonic: tor can report a lower percentage after losing a
-// connection, so callers must not treat a decrease as an error.
-func WaitBootstrapped(ctx context.Context, ctrl *Control, poll time.Duration, onProgress func(int)) error {
+// connection, so callers must not treat a decrease as an error. Nor is a poll that
+// fails the end of the bootstrap: tor is still working on it, and giving up would
+// abandon a live process that nothing goes on to call ready.
+func WaitBootstrapped(
+	ctx context.Context, read func() (int, error), poll time.Duration, onProgress func(int),
+) error {
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
+	var pct int
 	for {
-		pct, err := ctrl.BootstrapPercent()
-		if err != nil {
-			return err
-		}
-		if onProgress != nil {
-			onProgress(pct)
-		}
-		if pct >= 100 {
-			return nil
+		latest, err := read()
+		if err == nil {
+			pct = latest
+			if onProgress != nil {
+				onProgress(pct)
+			}
+			if pct >= 100 {
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("bootstrap stalled at %d%%: %w", pct, ctx.Err())
+			return errors.Join(fmt.Errorf("bootstrap stopped at %d%%: %w", pct, ctx.Err()), err)
 		case <-ticker.C:
 		}
 	}

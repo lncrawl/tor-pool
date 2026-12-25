@@ -4,14 +4,19 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
+	"os"
 	"syscall"
+	"time"
 )
 
-// relayBufferSize is per direction per connection. 32 KiB is a compromise:
-// large enough that a fast download is not syscall-bound, small enough that a
-// pool serving hundreds of concurrent connections does not balloon.
-const relayBufferSize = 32 * 1024
+// relayLinger is how long a client may keep a tunnel open after the destination
+// has closed it.
+//
+// Tor ends the whole stream when the far side closes, so nothing the client sends
+// from then on can arrive. A client that never closes its half would otherwise
+// hold a goroutine and two descriptors for as long as it lives. The pause exists
+// so the client can finish reading what is already in flight.
+const relayLinger = 30 * time.Second
 
 // relayResult reports what a completed relay transferred and whether the
 // transport failed.
@@ -24,38 +29,42 @@ type relayResult struct {
 // relay copies bytes both ways until either side finishes, then returns totals.
 //
 // A normal proxy connection ends with one side closing, so an EOF or a "use of
-// closed connection" is success, not failure. Only a genuine transport error —
-// a reset, an unreachable network — counts against the instance, because
-// misclassifying here would quarantine healthy instances for doing their job.
+// closed connection" is success, not failure. Only an error that could have come
+// from the instance counts against it, because misclassifying here would
+// quarantine healthy instances for doing their job.
 func relay(client, upstream net.Conn) relayResult {
-	var (
-		wg   sync.WaitGroup
-		up   int64
-		down int64
-		errs [2]error
-	)
+	return relayWithin(client, upstream, relayLinger)
+}
 
-	wg.Add(2)
+func relayWithin(client, upstream net.Conn, linger time.Duration) relayResult {
+	var (
+		up    int64
+		upErr error
+		done  = make(chan struct{})
+	)
 	go func() {
-		defer wg.Done()
-		up, errs[0] = copyStream(upstream, client)
+		defer close(done)
+		up, upErr = copyStream(upstream, client)
 		// Half-close so the target sees the client's EOF and can respond,
 		// instead of waiting for a full close that may never come.
 		closeWrite(upstream)
 	}()
-	go func() {
-		defer wg.Done()
-		down, errs[1] = copyStream(client, upstream)
-		closeWrite(client)
-	}()
-	wg.Wait()
 
-	return relayResult{BytesUp: up, BytesDown: down, Err: errors.Join(errs[0], errs[1])}
+	down, downErr := copyStream(client, upstream)
+	closeWrite(client)
+	_ = client.SetReadDeadline(time.Now().Add(linger))
+	<-done
+
+	return relayResult{BytesUp: up, BytesDown: down, Err: errors.Join(upErr, downErr)}
 }
 
+// copyStream copies one direction to its end.
+//
+// No buffer is supplied on purpose: between two TCP connections io.Copy splices
+// inside the kernel, and one passed in here would be allocated for every
+// connection and never touched.
 func copyStream(dst, src net.Conn) (int64, error) {
-	buf := make([]byte, relayBufferSize)
-	n, err := io.CopyBuffer(dst, src, buf)
+	n, err := io.Copy(dst, src)
 	if isExpectedClose(err) {
 		return n, nil
 	}
@@ -82,7 +91,14 @@ func isExpectedClose(err error) bool {
 		errors.Is(err, syscall.EPIPE),
 		// A client that navigates away resets rather than closing cleanly.
 		// That is the client's business, not the instance's fault.
-		errors.Is(err, syscall.ECONNRESET):
+		errors.Is(err, syscall.ECONNRESET),
+		// relayLinger ran out on a client that never closed its half.
+		errors.Is(err, os.ErrDeadlineExceeded),
+		// The instance is on loopback, where none of these can happen: they are
+		// the client's network going away, a laptop put to sleep mid-download.
+		errors.Is(err, syscall.ETIMEDOUT),
+		errors.Is(err, syscall.EHOSTUNREACH),
+		errors.Is(err, syscall.ENETUNREACH):
 		return true
 	default:
 		return false

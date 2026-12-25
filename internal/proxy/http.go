@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -17,6 +19,15 @@ import (
 // before it is closed. Without it every keep-alive client that walks away holds
 // a goroutine and an upstream tor connection open indefinitely.
 const httpIdleTimeout = 2 * time.Minute
+
+// maxRequestHeader bounds one request's line and headers, the same as net/http's
+// own server does by default.
+const maxRequestHeader = http.DefaultMaxHeaderBytes
+
+// responseTimeout bounds how long an origin may take to start answering. Generous,
+// since a slow answer over tor is ordinary; without it one that never comes holds
+// the client, the goroutine and the tor stream for good.
+const responseTimeout = 5 * time.Minute
 
 // hopByHopHeaders never reach the origin server. Proxy-Authorization carries the
 // session key and forwarding it would hand every visited site the key that names
@@ -47,7 +58,10 @@ var hopByHopHeaders = []string{
 func (s *Server) handleHTTP(ctx context.Context, client net.Conn) {
 	defer func() { _ = client.Close() }()
 
-	br := bufio.NewReader(client)
+	// Headers are read before the credential among them can be checked, so their
+	// size is bounded here: http.ReadRequest sets no limit of its own.
+	limited := &io.LimitedReader{R: client}
+	br := bufio.NewReader(limited)
 	var upstream *httpUpstream
 	defer func() {
 		if upstream != nil {
@@ -59,6 +73,7 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn) {
 		if err := client.SetReadDeadline(time.Now().Add(httpIdleTimeout)); err != nil {
 			return
 		}
+		limited.N = maxRequestHeader
 		req, err := http.ReadRequest(br)
 		if err != nil {
 			// EOF or an idle timeout is how a keep-alive connection ends.
@@ -68,6 +83,7 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn) {
 		if err := client.SetReadDeadline(time.Time{}); err != nil {
 			return
 		}
+		limited.N = math.MaxInt64
 
 		// Authenticated per request, not per connection: a keep-alive client can
 		// change or drop Proxy-Authorization on its second request, and checking
@@ -120,24 +136,70 @@ func (s *Server) handleHTTP(ctx context.Context, client net.Conn) {
 			upstream.close()
 			upstream = nil
 		}
-		if upstream == nil {
-			upstream, err = s.dialUpstream(ctx, key, instance, socksAddr, tgt)
-			if err != nil {
-				writeHTTPError(client, http.StatusBadGateway, "tor could not reach the destination")
+
+		if req.ContentLength != 0 {
+			req.Body = &clientBody{ReadCloser: req.Body}
+		}
+		if expectsContinue(req) {
+			// Answered here rather than by the origin: the body is forwarded as it
+			// is read, so waiting for the origin's go-ahead would wait on a client
+			// that is itself waiting.
+			if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+				s.router.Finish(key, Outcome{Instance: instance, Failed: true})
 				return
 			}
-			s.sampleExitSoon(ctx, instance)
 		}
 
-		keepClient, keepUpstream := s.exchange(client, upstream, req, key)
-		if !keepUpstream {
-			upstream.close()
-			upstream = nil
+		var res exchangeResult
+		for {
+			if upstream == nil {
+				upstream, err = s.dialUpstream(ctx, key, instance, socksAddr, tgt)
+				if err != nil {
+					writeHTTPError(client, http.StatusBadGateway, "tor could not reach the destination")
+					return
+				}
+				s.sampleExitSoon(instance)
+			}
+			res = s.exchange(client, upstream, req, key)
+			if !res.keepUpstream {
+				upstream.close()
+				upstream = nil
+			}
+			if !res.stale {
+				break
+			}
 		}
-		if !keepClient {
+		if !res.keepClient {
 			return
 		}
 	}
+}
+
+// expectsContinue reports whether the client is holding its body back until told
+// to send it.
+func expectsContinue(req *http.Request) bool {
+	return req.ProtoAtLeast(1, 1) && req.ContentLength != 0 &&
+		strings.EqualFold(req.Header.Get("Expect"), "100-continue")
+}
+
+// clientBody remembers that reading a request body failed, which is what tells an
+// upload the client abandoned from an instance that stopped accepting it.
+type clientBody struct {
+	io.ReadCloser
+	err error
+}
+
+func (b *clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.err = err
+	}
+	return n, err
+}
+
+func clientBodyFailed(req *http.Request) bool {
+	body, ok := req.Body.(*clientBody)
+	return ok && body.err != nil
 }
 
 // httpUpstream is one connection to an origin server through a tor instance.
@@ -147,6 +209,9 @@ type httpUpstream struct {
 	instance int
 	target   string
 	latency  time.Duration
+	// used is set once a response has come back over this connection, which makes
+	// it one the origin may have closed since.
+	used bool
 }
 
 func (u *httpUpstream) serves(instance int, t target) bool {
@@ -175,33 +240,46 @@ func (s *Server) dialUpstream(
 	}, nil
 }
 
-// exchange forwards one request and copies the response back, reporting which of
-// the two connections can carry another.
+// exchangeResult says what may happen next on the two connections.
 //
-// They are separate answers: an origin server that closes after responding says
+// Keeping them apart matters: an origin server that closes after responding says
 // nothing about whether this client can send another request, and closing the
 // client connection for it would make every such response look to the client
 // like the proxy hung up.
+type exchangeResult struct {
+	keepClient   bool
+	keepUpstream bool
+	// stale means the origin had already closed a reused connection and nothing
+	// has been accounted for or sent to the client, so the request can go again
+	// over a fresh one.
+	stale bool
+}
+
+// exchange forwards one request and copies the response back.
 func (s *Server) exchange(
 	client net.Conn, up *httpUpstream, req *http.Request, key string,
-) (keepClient, keepUpstream bool) {
+) exchangeResult {
 	clientWantsClose := req.Close || strings.EqualFold(req.Header.Get("Connection"), "close")
 
-	if err := forwardRequest(up.conn, req); err != nil {
-		s.log.Debug("forwarding request failed", "session", key, "error", err)
-		s.router.RecordTransportFailure(up.instance, "request_write_error")
-		s.router.Finish(key, Outcome{Instance: up.instance, Failed: true})
-		return false, false
-	}
-
-	resp, err := http.ReadResponse(up.reader, req)
+	resp, reason, err := roundTrip(up, req)
 	if err != nil {
-		s.log.Debug("reading upstream response failed", "session", key, "error", err)
-		s.router.RecordTransportFailure(up.instance, "response_read_error")
+		s.log.Debug("http exchange failed", "session", key, "reason", reason, "error", err)
+		// An origin closing an idle connection is routine, and the request that
+		// finds out is not evidence against the instance.
+		stale := up.used && !up.answering()
+		if stale && replayable(req) {
+			return exchangeResult{keepClient: !clientWantsClose, stale: true}
+		}
+		if !stale && !clientBodyFailed(req) {
+			s.router.RecordTransportFailure(up.instance, reason)
+		}
 		s.router.Finish(key, Outcome{Instance: up.instance, Failed: true})
 		writeHTTPError(client, http.StatusBadGateway, "no response from the destination")
-		return false, false
+		return exchangeResult{}
 	}
+	up.used = true
+	keepUpstream := !resp.Close
+	keepClient := !clientWantsClose && reframe(resp, req)
 
 	// resp.Write reads the body to EOF, which is also what leaves the upstream
 	// connection positioned for the next response.
@@ -218,11 +296,82 @@ func (s *Server) exchange(
 	})
 	if writeErr != nil {
 		s.log.Debug("writing response to client failed", "session", key, "error", writeErr)
-		return false, false
+		return exchangeResult{}
 	}
 	// Only the first request through a connection paid for the handshake.
 	up.latency = 0
-	return !clientWantsClose, !resp.Close
+	return exchangeResult{keepClient: keepClient, keepUpstream: keepUpstream}
+}
+
+// roundTrip sends a request and reads the response's headers, naming the half
+// that failed if one did.
+func roundTrip(up *httpUpstream, req *http.Request) (resp *http.Response, reason string, err error) {
+	if err := forwardRequest(up.conn, req); err != nil {
+		return nil, "request_write_error", err
+	}
+	if err := up.conn.SetReadDeadline(time.Now().Add(responseTimeout)); err != nil {
+		return nil, "response_read_error", err
+	}
+	for {
+		resp, err = http.ReadResponse(up.reader, req)
+		if err != nil {
+			return nil, "response_read_error", err
+		}
+		// An interim response is not the answer. Passing one on as though it were
+		// leaves the real response unread, to be delivered to the next request.
+		if resp.StatusCode >= http.StatusOK || resp.StatusCode == http.StatusSwitchingProtocols {
+			break
+		}
+	}
+	if err := up.conn.SetReadDeadline(time.Time{}); err != nil {
+		return nil, "response_read_error", err
+	}
+	return resp, "", nil
+}
+
+// answering reports whether the origin has sent anything that was not yet read.
+func (u *httpUpstream) answering() bool { return u.reader.Buffered() > 0 }
+
+// replayable reports whether a request can safely be sent a second time: it has
+// no body to have been consumed, and repeating it changes nothing.
+func replayable(req *http.Request) bool {
+	if req.ContentLength != 0 {
+		return false
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	default:
+		return false
+	}
+}
+
+// reframe makes a response describe the client's connection rather than the
+// origin's, and reports whether the client can tell where it ends without the
+// connection closing.
+//
+// A body the origin ends by closing has no length to pass on. Sent as it stands
+// down a connection that stays open, it leaves the client waiting for more until
+// the idle timeout — so it is chunked, which only HTTP/1.1 understands.
+func reframe(resp *http.Response, req *http.Request) (delimited bool) {
+	for _, header := range hopByHopHeaders {
+		resp.Header.Del(header)
+	}
+	resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+	resp.Close = false
+
+	hasBody := req.Method != http.MethodHead &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified
+	if !hasBody || resp.ContentLength >= 0 {
+		return true
+	}
+	if !req.ProtoAtLeast(1, 1) {
+		resp.TransferEncoding = nil
+		resp.Close = true
+		return false
+	}
+	resp.TransferEncoding = []string{"chunked"}
+	return true
 }
 
 // tunnel establishes a CONNECT tunnel and relays it until either side closes.
@@ -248,7 +397,7 @@ func (s *Server) tunnel(
 		return
 	}
 
-	s.sampleExitSoon(ctx, instance)
+	s.sampleExitSoon(instance)
 
 	// Anything the client pipelined behind the CONNECT — a TLS ClientHello,
 	// typically — is already in the reader and must be relayed, not dropped.
@@ -337,6 +486,13 @@ func httpTarget(req *http.Request) (target, error) {
 func forwardRequest(upstream net.Conn, req *http.Request) error {
 	for _, header := range hopByHopHeaders {
 		req.Header.Del(header)
+	}
+	// Already answered by handleHTTP, and the origin would answer it again.
+	req.Header.Del("Expect")
+	if _, sent := req.Header["User-Agent"]; !sent {
+		// Request.Write names Go's own client when the caller names nothing, which
+		// announces the proxy to every site it visits. An empty value sends none.
+		req.Header.Set("User-Agent", "")
 	}
 	// Let Request.Write decide the framing from the body it has, rather than
 	// forwarding the client's own idea of it.

@@ -61,6 +61,8 @@ func NewEventLog(size int) *EventLog {
 // Add records an event and fans it out to subscribers.
 func (l *EventLog) Add(e Event) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	l.seq++
 	e.Seq = l.seq
 	if e.At.IsZero() {
@@ -73,13 +75,11 @@ func (l *EventLog) Add(e Event) {
 		l.full = true
 	}
 
-	subs := make([]chan Event, 0, len(l.subscribers))
+	// Sent under the lock because releasing a subscription closes its channel:
+	// outside it, a dashboard tab closed at the wrong moment turned this into a
+	// send on a closed channel, which panics the process that owns every tor. The
+	// sends never block, so the lock is not held up by a slow reader.
 	for _, ch := range l.subscribers {
-		subs = append(subs, ch)
-	}
-	l.mu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- e:
 		default:
@@ -137,8 +137,10 @@ func (l *EventLog) Subscribe(buffer int) (events <-chan Event, release func()) {
 
 	return ch, func() {
 		l.mu.Lock()
-		delete(l.subscribers, id)
-		l.mu.Unlock()
-		close(ch)
+		defer l.mu.Unlock()
+		if _, live := l.subscribers[id]; live {
+			delete(l.subscribers, id)
+			close(ch)
+		}
 	}
 }

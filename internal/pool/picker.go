@@ -21,7 +21,7 @@ func pick(candidates []*tor.Instance, counts map[int]int, exclude int) *tor.Inst
 	if best != nil {
 		return best
 	}
-	return pickExcluding(candidates, counts, -1)
+	return pickExcluding(candidates, counts, unpinned)
 }
 
 func pickExcluding(candidates []*tor.Instance, counts map[int]int, exclude int) *tor.Instance {

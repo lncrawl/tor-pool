@@ -98,57 +98,34 @@ type Pool struct {
 	stats  *stats.Collector
 	events *stats.EventLog
 
-	sampleMu       sync.Mutex
-	lastExitSample map[int]time.Time
-
-	healthMu sync.Mutex
-	health   map[int]*health
+	// mu guards everything below. It is held for bookkeeping only, never across a
+	// control-port command or a process operation.
+	mu     sync.Mutex
+	states map[int]*instanceState
 
 	// ctx is the pool's own lifetime, captured by Run. Remediation uses it so a
 	// restart is not abandoned when the request that triggered it goes away.
 	ctx context.Context
 
-	// remediating guards against two remediations running on one instance at
-	// once, which could restart tor underneath itself.
-	remediating map[int]bool
-
-	// startAttempts counts consecutive failed launches per instance, so a second
-	// attempt can wipe the state a first one preserved.
-	startAttempts map[int]int
-
-	// rotating counts the rotations in flight per instance, so assignment can
-	// steer new callers away from an instance that has no circuits right now.
-	rotating map[int]int
-
-	// quietUntil is when an instance stops being excused for failures caused by
-	// its own rotation.
-	quietUntil map[int]time.Time
-
-	// exitSince is when each instance's current exit identity began, which is
-	// what EXIT_TTL is measured against.
-	exitSince map[int]time.Time
-
 	// sweeping guards a pool-wide rotation, which runs one instance at a time
 	// and would otherwise be started again by every click while it ran.
 	sweeping bool
+
+	// resizing serialises resizes. Each works out how many instances to add or
+	// retire from the size it finds, so two at once overshoot.
+	resizing sync.Mutex
 }
 
 // New builds a pool over an existing fleet.
 func New(cfg *config.Config, fleet *tor.Fleet, log *slog.Logger) *Pool {
 	return &Pool{
-		cfg:            cfg,
-		fleet:          fleet,
-		sessions:       newSessions(cfg.SessionTTL, cfg.MaxSessions),
-		log:            log,
-		lastExitSample: make(map[int]time.Time),
-		stats:          stats.NewCollector(cfg.HistoryResolution, cfg.HistoryWindow),
-		events:         stats.NewEventLog(eventLogSize),
-		health:         make(map[int]*health),
-		remediating:    make(map[int]bool),
-		startAttempts:  make(map[int]int),
-		rotating:       make(map[int]int),
-		quietUntil:     make(map[int]time.Time),
-		exitSince:      make(map[int]time.Time),
+		cfg:      cfg,
+		fleet:    fleet,
+		sessions: newSessions(cfg.SessionTTL, cfg.MaxSessions),
+		log:      log,
+		stats:    stats.NewCollector(cfg.HistoryResolution, cfg.HistoryWindow),
+		events:   stats.NewEventLog(eventLogSize),
+		states:   make(map[int]*instanceState),
 	}
 }
 
@@ -162,19 +139,6 @@ func (p *Pool) policy() healthPolicy {
 		Backoff:          p.cfg.RemediationBackoff,
 		MaxBackoff:       p.cfg.MaxRemediationBackoff,
 	}
-}
-
-// healthFor returns an instance's health record, creating it on first sight.
-func (p *Pool) healthFor(instance int) *health {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
-
-	h, ok := p.health[instance]
-	if !ok {
-		h = newHealth()
-		p.health[instance] = h
-	}
-	return h
 }
 
 // Health returns the reportable health of every instance.
@@ -198,27 +162,6 @@ func (p *Pool) Health() map[int]HealthView {
 // baseline failures, while a captcha is worth several of those.
 func (p *Pool) QuarantineScore() int { return p.policy().quarantineScore() }
 
-// forgetInstance drops health state for a retired instance so the maps do not
-// grow across resizes.
-func (p *Pool) forgetInstance(instance int) {
-	p.healthMu.Lock()
-	delete(p.health, instance)
-	delete(p.remediating, instance)
-	delete(p.startAttempts, instance)
-	delete(p.rotating, instance)
-	delete(p.quietUntil, instance)
-	delete(p.exitSince, instance)
-	p.healthMu.Unlock()
-
-	p.sampleMu.Lock()
-	delete(p.lastExitSample, instance)
-	p.sampleMu.Unlock()
-
-	// Indexes are reused, so a retired instance's counters would otherwise be
-	// inherited by whatever takes its place.
-	p.stats.Forget(instance)
-}
-
 // Fleet exposes the underlying fleet for lifecycle operations.
 func (p *Pool) Fleet() *tor.Fleet { return p.fleet }
 
@@ -231,9 +174,9 @@ func (p *Pool) Fleet() *tor.Fleet { return p.fleet }
 // sharing a loop with the session sweep and the process supervisor meant a
 // pool-wide rotation stopped both of them for tens of seconds.
 func (p *Pool) Run(ctx context.Context) {
-	p.healthMu.Lock()
+	p.mu.Lock()
 	p.ctx = ctx
-	p.healthMu.Unlock()
+	p.mu.Unlock()
 
 	go p.runExitPoll(ctx)
 	if p.cfg.ExitTTL > 0 {
@@ -254,7 +197,7 @@ func (p *Pool) Run(ctx context.Context) {
 				p.log.Debug("idle sessions expired", "count", n)
 			}
 		case <-supervise.C:
-			p.superviseProcesses(ctx)
+			p.superviseProcesses()
 		}
 	}
 }
@@ -282,11 +225,17 @@ func (p *Pool) runExitPoll(ctx context.Context) {
 // no exit to report, and one whose control connection is mid-command is skipped
 // rather than queued behind it — the next tick is soon enough.
 func (p *Pool) RefreshExitNodes() {
+	// Side by side, so one control port that has stopped answering does not hold up
+	// the reading of every other.
+	var wg sync.WaitGroup
 	for _, inst := range p.readyInstances() {
-		if _, err := inst.TryRefreshExitNode(); err != nil {
-			p.log.Debug("exit node unavailable", "instance", inst.Index(), "error", err)
-		}
+		wg.Go(func() {
+			if _, err := inst.TryRefreshExitNode(); err != nil {
+				p.log.Debug("exit node unavailable", "instance", inst.Index(), "error", err)
+			}
+		})
 	}
+	wg.Wait()
 }
 
 // pinExits locks any ready instance that is not pinned to an exit relay yet.
@@ -324,55 +273,70 @@ func (p *Pool) pinExits(ctx context.Context) {
 // pool, so reassignment only ever happens for a reason worth logging.
 func (p *Pool) Route(key string) (*tor.Instance, error) {
 	now := time.Now()
-	avoid := -1
+	for {
+		previous, avoid := p.sessions.instanceOf(key), unpinned
+		if previous != unpinned {
+			var routable, rotating bool
+			inst, alive := p.fleet.Get(previous)
+			if alive {
+				routable, rotating = p.condition(inst, now)
+			}
+			switch {
+			case !routable:
+				p.log.Info("session's instance is unavailable, reassigning",
+					"session", key, "previous_instance", previous)
+				avoid = previous
 
-	// Look up before accounting: a reassignment must not be counted as two
-	// requests on the session.
-	if sess, ok := p.sessions.lookup(key); ok {
-		inst, alive := p.fleet.Get(sess.Instance)
-		switch {
-		case !alive || !inst.Ready():
-			p.log.Info("session's instance is unavailable, reassigning",
-				"session", key, "previous_instance", sess.Instance)
-			p.sessions.drop(key)
+			case p.cfg.DrainOnRotate && rotating:
+				// The instance has just thrown its circuits away, so this request
+				// would wait on a rebuild it never asked for. Diverting the session
+				// covers the ones already pinned when the rotation began; this covers
+				// the ones that arrive during it.
+				p.log.Debug("session's instance is rotating, reassigning",
+					"session", key, "previous_instance", previous)
+				avoid = previous
 
-		case p.cfg.DrainOnRotate && p.isRotating(sess.Instance):
-			// The instance has just thrown its circuits away, so this request
-			// would wait on a rebuild it never asked for. Diverting the session
-			// covers the ones already pinned when the rotation began; this covers
-			// the ones that arrive during it.
-			p.log.Debug("session's instance is rotating, reassigning",
-				"session", key, "previous_instance", sess.Instance)
-			avoid = sess.Instance
+			case p.sessions.begin(key, previous, now):
+				return inst, nil
 
-		default:
-			p.sessions.begin(key, now)
-			return inst, nil
+			default:
+				continue
+			}
 		}
-	}
 
-	inst, err := p.assign(key, now, avoid)
-	if err != nil {
-		return nil, err
+		inst, err := p.choose(avoid)
+		if err != nil {
+			return nil, err
+		}
+		// Either step failing means another request moved the session first, and
+		// where that one put it is where this one belongs too.
+		if !p.sessions.pinFrom(key, previous, inst.Index(), now) ||
+			!p.sessions.begin(key, inst.Index(), now) {
+			continue
+		}
+		if inst.Index() != previous {
+			p.log.Info("session pinned", "session", key, "instance", inst.Index())
+		}
+		return inst, nil
 	}
-	p.sessions.begin(key, now)
-	return inst, nil
 }
 
-// assign pins key to the least loaded healthy instance, avoiding exclude when
-// it can.
-func (p *Pool) assign(key string, now time.Time, exclude int) (*tor.Instance, error) {
-	candidates := p.readyInstances()
-	if len(candidates) == 0 {
-		return nil, ErrNoInstance
-	}
-	candidates = p.preferSettled(candidates)
-
-	inst := pick(candidates, p.sessions.countByInstance(), exclude)
+// choose picks the least loaded healthy instance, avoiding exclude when it can.
+func (p *Pool) choose(exclude int) (*tor.Instance, error) {
+	inst := pick(p.preferSettled(p.readyInstances()), p.sessions.countByInstance(), exclude)
 	if inst == nil {
 		return nil, ErrNoInstance
 	}
+	return inst, nil
+}
 
+// assign moves key to the least loaded healthy instance, avoiding exclude when it
+// can.
+func (p *Pool) assign(key string, now time.Time, exclude int) (*tor.Instance, error) {
+	inst, err := p.choose(exclude)
+	if err != nil {
+		return nil, err
+	}
 	if p.sessions.pin(key, inst.Index(), now) {
 		p.log.Info("session pinned", "session", key, "instance", inst.Index())
 	}
@@ -407,10 +371,7 @@ func (p *Pool) Events() *stats.EventLog { return p.events }
 // fresh circuit, which is the slow path and only worth it when the caller
 // believes that exit itself is burnt.
 func (p *Pool) RotateSession(key string, newnym bool) (*tor.Instance, error) {
-	previous := -1
-	if sess, ok := p.sessions.lookup(key); ok {
-		previous = sess.Instance
-	}
+	previous := p.sessions.instanceOf(key)
 
 	inst, err := p.assign(key, time.Now(), previous)
 	if err != nil {
@@ -422,7 +383,7 @@ func (p *Pool) RotateSession(key string, newnym bool) (*tor.Instance, error) {
 	// is then the only way to keep the promise the call makes, because a rotation
 	// that leaves the exit IP alone did nothing at all.
 	stayedPut := inst.Index() == previous
-	if (newnym || stayedPut) && previous >= 0 {
+	if (newnym || stayedPut) && previous != unpinned {
 		// The vacated instance rotates exactly like an operator-requested rotation
 		// would, including retiring its circuits and moving the *other* sessions
 		// off it: they are pinned to the exit this caller just declared burnt.
@@ -486,9 +447,9 @@ func (p *Pool) SessionsPerInstance() map[int]int { return p.sessions.countByInst
 // and a session rotation can overlap on one instance, and the first to finish
 // must not clear the other's mark.
 func (p *Pool) beginRotation(instance int) {
-	p.healthMu.Lock()
-	p.rotating[instance]++
-	p.healthMu.Unlock()
+	p.mu.Lock()
+	p.stateLocked(instance).rotating++
+	p.mu.Unlock()
 }
 
 // beginRotationExclusive is beginRotation for a caller that has nothing to add to
@@ -498,12 +459,13 @@ func (p *Pool) beginRotation(instance int) {
 // that asks twice in quick succession would queue a second ten second wait for an
 // identity change the first one already delivered.
 func (p *Pool) beginRotationExclusive(instance int) bool {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
-	if p.rotating[instance] > 0 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.stateLocked(instance)
+	if st.rotating > 0 {
 		return false
 	}
-	p.rotating[instance]++
+	st.rotating++
 	return true
 }
 
@@ -512,33 +474,29 @@ func (p *Pool) beginRotationExclusive(instance int) bool {
 func (p *Pool) endRotation(instance int) {
 	now := time.Now()
 
-	p.healthMu.Lock()
-	if p.rotating[instance] <= 1 {
-		delete(p.rotating, instance)
-	} else {
-		p.rotating[instance]--
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.states[instance]
+	if !ok {
+		// Retired while it rotated. A record made now would be inherited by
+		// whichever instance takes the index next.
+		return
 	}
-	p.quietUntil[instance] = now.Add(rotationGrace)
+	st.rotating = max(st.rotating-1, 0)
+	st.quietUntil = now.Add(rotationGrace)
 	// Every rotation ends here, so this is the one place the scheduled-rotation
 	// clock has to restart — an attempt that failed against a wedged control port
 	// included, or the schedule would retry it on every tick.
-	p.exitSince[instance] = now
-	p.healthMu.Unlock()
-}
-
-// isRotating reports whether a rotation is in flight on an instance.
-func (p *Pool) isRotating(instance int) bool {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
-	return p.rotating[instance] > 0
+	st.exitSince = now
 }
 
 // rotationWindow reports whether an instance is rotating or still inside the
 // grace period that follows one.
 func (p *Pool) rotationWindow(instance int, now time.Time) bool {
-	p.healthMu.Lock()
-	defer p.healthMu.Unlock()
-	return p.rotating[instance] > 0 || now.Before(p.quietUntil[instance])
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.stateLocked(instance)
+	return st.rotating > 0 || now.Before(st.quietUntil)
 }
 
 // preferSettled drops the instances that are mid-rotation, unless that would
@@ -549,19 +507,16 @@ func (p *Pool) rotationWindow(instance int, now time.Time) bool {
 // against — a rotation it never asked for. It stays a candidate of last resort
 // because a single-instance pool must still route.
 func (p *Pool) preferSettled(candidates []*tor.Instance) []*tor.Instance {
-	p.healthMu.Lock()
-	rotating := len(p.rotating)
 	settled := make([]*tor.Instance, 0, len(candidates))
-	if rotating > 0 {
-		for _, inst := range candidates {
-			if p.rotating[inst.Index()] == 0 {
-				settled = append(settled, inst)
-			}
+	p.mu.Lock()
+	for _, inst := range candidates {
+		if p.stateLocked(inst.Index()).rotating == 0 {
+			settled = append(settled, inst)
 		}
 	}
-	p.healthMu.Unlock()
+	p.mu.Unlock()
 
-	if rotating == 0 || len(settled) == 0 {
+	if len(settled) == 0 {
 		return candidates
 	}
 	return settled
@@ -583,18 +538,19 @@ func (p *Pool) divertSessions(instance int) int {
 	now := time.Now()
 
 	var moved int
-	for _, sess := range p.sessions.list() {
-		if sess.Instance != instance {
-			continue
-		}
-		if _, err := p.assign(sess.Key, now, instance); err != nil {
+	for _, key := range p.sessions.keysOn(instance) {
+		inst, err := p.choose(instance)
+		if err != nil || inst.Index() == instance {
 			// Nothing else can take it. Leaving the pinning alone beats dropping
 			// it: the instance is losing its exit, not its ability to serve.
-			p.log.Warn("cannot divert session off rotating instance",
-				"session", sess.Key, "instance", instance, "error", err)
-			continue
+			p.log.Warn("cannot divert sessions off rotating instance",
+				"instance", instance, "error", err)
+			break
 		}
-		moved++
+		// Unless it has moved on by itself in the meantime.
+		if p.sessions.pinFrom(key, instance, inst.Index(), now) {
+			moved++
+		}
 	}
 	return moved
 }
@@ -609,24 +565,34 @@ func (p *Pool) DrainInstance(instance int) int {
 }
 
 // readyInstances returns the instances that can currently carry traffic.
-//
-// An instance must be both bootstrapped *and* in a routable health state: a
-// quarantined instance is alive and would happily serve, which is exactly why
-// the health gate has to be checked here and not left to the process state.
 func (p *Pool) readyInstances() []*tor.Instance {
 	now := time.Now()
 	all := p.fleet.Instances()
 
 	ready := make([]*tor.Instance, 0, len(all))
 	for _, inst := range all {
-		if !inst.Ready() {
-			continue
-		}
-		h := p.healthFor(inst.Index())
-		h.markReady()
-		if h.routable(now) {
+		if routable, _ := p.condition(inst, now); routable {
 			ready = append(ready, inst)
 		}
 	}
 	return ready
+}
+
+// condition reports whether an instance can currently carry traffic, and whether it
+// is in the middle of a rotation.
+//
+// To carry traffic it must be both bootstrapped *and* in a routable health state: a quarantined
+// instance is alive and would happily serve, which is exactly why the health gate
+// has to be checked here and not left to the process state.
+func (p *Pool) condition(inst *tor.Instance, now time.Time) (routable, rotating bool) {
+	if !inst.Ready() {
+		return false, false
+	}
+	p.mu.Lock()
+	st := p.stateLocked(inst.Index())
+	h, rotating := st.health, st.rotating > 0
+	p.mu.Unlock()
+
+	h.markReady()
+	return h.routable(now), rotating
 }

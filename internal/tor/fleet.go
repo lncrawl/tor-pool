@@ -1,11 +1,14 @@
 package tor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -41,7 +44,17 @@ type Fleet struct {
 
 	mu        sync.RWMutex
 	instances map[int]*Instance
+	// ordered is instances sorted by index. It is replaced, never modified, so a
+	// reader keeps a consistent view without copying it.
+	ordered []*Instance
+	// retiring holds the indexes whose tor is still shutting down. Their ports are
+	// in use until it exits, so they cannot be handed out yet.
+	retiring map[int]bool
+	closed   bool
 }
+
+// ErrFleetClosed means the fleet is shutting down and takes no new instances.
+var ErrFleetClosed = errors.New("tor: fleet is shutting down")
 
 // NewFleet creates an empty fleet. Call Start to bring instances up.
 func NewFleet(opts FleetOptions, log *slog.Logger) *Fleet {
@@ -49,6 +62,7 @@ func NewFleet(opts FleetOptions, log *slog.Logger) *Fleet {
 		opts:      opts,
 		log:       log,
 		instances: make(map[int]*Instance, opts.Size),
+		retiring:  make(map[int]bool),
 	}
 }
 
@@ -59,8 +73,6 @@ func NewFleet(opts FleetOptions, log *slog.Logger) *Fleet {
 // network-bound and largely parallel, so a pool of 10 is usable in about the
 // time one instance takes. The rest join as they finish.
 func (f *Fleet) Start(ctx context.Context) error {
-	ready := make(chan int, f.opts.Size)
-
 	for n := range f.opts.Size {
 		if n > 0 && f.opts.SpawnStagger > 0 {
 			// Staggering keeps N simultaneous consensus fetches from
@@ -71,7 +83,7 @@ func (f *Fleet) Start(ctx context.Context) error {
 			case <-time.After(f.opts.SpawnStagger):
 			}
 		}
-		inst, err := f.Add(ctx, ready)
+		inst, err := f.Add(ctx)
 		if err != nil {
 			return err
 		}
@@ -82,25 +94,32 @@ func (f *Fleet) Start(ctx context.Context) error {
 	if need > f.opts.Size {
 		need = f.opts.Size
 	}
-	for got := 0; got < need; {
+	// Asked rather than told: an instance whose first launch failed becomes ready
+	// through a restart, and that one counts too.
+	ticker := time.NewTicker(readyPoll)
+	defer ticker.Stop()
+	for f.ReadyCount() < need {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for %d ready instance(s): %w", need, ctx.Err())
-		case idx := <-ready:
-			if idx >= 0 {
-				got++
-				f.log.Info("instance ready", "instance", idx, "ready", got, "need", need)
-			}
+		case <-ticker.C:
 		}
 	}
 	return nil
 }
 
+// readyPoll is how often Start checks whether enough instances are up.
+const readyPoll = 200 * time.Millisecond
+
 // Add creates and starts one more instance, returning as soon as the process is
-// launched. Bootstrap completion is reported asynchronously on ready (which may
-// be nil); a failed start sends -1.
-func (f *Fleet) Add(ctx context.Context, ready chan<- int) (*Instance, error) {
+// launched. It bootstraps in the background; ask Ready to find out when it can
+// carry traffic.
+func (f *Fleet) Add(ctx context.Context) (*Instance, error) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil, ErrFleetClosed
+	}
 	index := f.freeIndexLocked()
 	cfg := InstanceConfig{
 		Index:               index,
@@ -115,27 +134,24 @@ func (f *Fleet) Add(ctx context.Context, ready chan<- int) (*Instance, error) {
 		ExtraConfig:         f.opts.ExtraTorConfig,
 	}
 	inst := NewInstance(f.opts.Binary, cfg, f.log)
+	// Before anyone can see it: an instance that is neither running nor starting
+	// reads as one whose process died.
+	inst.starting = true
 	f.instances[index] = inst
-	f.mu.Unlock()
+	f.reorderLocked()
 
 	// Start blocks until bootstrapped, so it runs in the background and the
 	// caller learns about readiness through the channel.
 	go func() {
 		if err := inst.Start(ctx); err != nil {
-			if !errors.Is(err, context.Canceled) {
+			if ctx.Err() == nil && !inst.isClosed() {
 				f.log.Error("instance failed to start", "instance", index, "error", err)
-			}
-			if ready != nil {
-				ready <- -1
 			}
 			return
 		}
 		// The exit relay is only knowable once a circuit exists.
 		if _, err := inst.RefreshExitNode(); err != nil {
 			f.log.Debug("exit node not resolvable yet", "instance", index, "error", err)
-		}
-		if ready != nil {
-			ready <- index
 		}
 	}()
 
@@ -152,41 +168,46 @@ func (f *Fleet) Add(ctx context.Context, ready chan<- int) (*Instance, error) {
 // been within its configured bounds.
 func (f *Fleet) freeIndexLocked() int {
 	for index := 0; ; index++ {
-		if _, taken := f.instances[index]; !taken {
+		if _, taken := f.instances[index]; !taken && !f.retiring[index] {
 			return index
 		}
 	}
+}
+
+func (f *Fleet) reorderLocked() {
+	f.ordered = slices.SortedFunc(maps.Values(f.instances), func(a, b *Instance) int {
+		return cmp.Compare(a.Index(), b.Index())
+	})
 }
 
 // Remove stops an instance and drops it from the fleet.
 func (f *Fleet) Remove(index int) error {
 	f.mu.Lock()
 	inst, ok := f.instances[index]
-	delete(f.instances, index)
+	if ok {
+		delete(f.instances, index)
+		f.retiring[index] = true
+		f.reorderLocked()
+	}
 	f.mu.Unlock()
 
 	if !ok {
 		return fmt.Errorf("no instance %d", index)
 	}
-	return inst.Stop()
+	err := inst.Close()
+
+	f.mu.Lock()
+	delete(f.retiring, index)
+	f.mu.Unlock()
+	return err
 }
 
-// Instances returns a snapshot of the current instances, ordered by index.
+// Instances returns a snapshot of the current instances, ordered by index. The
+// slice is shared with every other caller and must not be modified.
 func (f *Fleet) Instances() []*Instance {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-
-	out := make([]*Instance, 0, len(f.instances))
-	for _, inst := range f.instances {
-		out = append(out, inst)
-	}
-	// Stable ordering keeps API responses and dashboard rows from jumping.
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j-1].Index() > out[j].Index(); j-- {
-			out[j-1], out[j] = out[j], out[j-1]
-		}
-	}
-	return out
+	return f.ordered
 }
 
 // Get returns one instance by index.
@@ -215,32 +236,24 @@ func (f *Fleet) ReadyCount() int {
 	return n
 }
 
-// Stop shuts every instance down. Instances stop in parallel because each one
-// waits out its own SIGTERM grace period.
+// Stop shuts every instance down for good. Instances stop in parallel because
+// each one waits out its own SIGTERM grace period.
 func (f *Fleet) Stop() error {
-	instances := f.Instances()
+	f.mu.Lock()
+	f.closed = true
+	instances := f.ordered
+	f.instances = make(map[int]*Instance)
+	f.ordered = nil
+	f.mu.Unlock()
 
 	var (
 		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
+		errs = make([]error, len(instances))
 	)
-	for _, inst := range instances {
-		wg.Add(1)
-		go func(inst *Instance) {
-			defer wg.Done()
-			if err := inst.Stop(); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-		}(inst)
+	for n, inst := range instances {
+		wg.Go(func() { errs[n] = inst.Close() })
 	}
 	wg.Wait()
-
-	f.mu.Lock()
-	f.instances = make(map[int]*Instance)
-	f.mu.Unlock()
 
 	return errors.Join(errs...)
 }

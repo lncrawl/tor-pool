@@ -30,15 +30,18 @@ var ErrNoControl = errors.New("tor: instance has no control connection")
 // try again than a queue behind a NEWNYM cooldown.
 var ErrControlBusy = errors.New("tor: control connection is busy")
 
+// ErrInstanceClosed means the instance has been retired and will not run again.
+var ErrInstanceClosed = errors.New("tor: instance is retired")
+
 // Instance is one supervised tor process together with its control connection.
 //
 // It owns the lifecycle of both: the process, the authenticated control
 // connection, and the state that says whether the pair is usable. Higher layers
 // treat it as an opaque backend they can route to, rotate, or restart.
 type Instance struct {
-	cfg   InstanceConfig
-	log   *slog.Logger
-	binry string
+	cfg    InstanceConfig
+	log    *slog.Logger
+	binary string
 
 	// startMu serialises the launch sequence. A restart must never run
 	// alongside the Start it is replacing: both write the torrc and spawn tor
@@ -59,6 +62,7 @@ type Instance struct {
 	bootstrap    int
 	bootstrapAt  time.Time
 	starting     bool
+	closed       bool
 	ready        bool
 	startedAt    time.Time
 	exitNode     ExitNode
@@ -74,7 +78,7 @@ type Instance struct {
 
 // NewInstance prepares an instance. Nothing runs until Start is called.
 func NewInstance(binary string, cfg InstanceConfig, log *slog.Logger) *Instance {
-	inst := &Instance{cfg: cfg, log: log.With("instance", cfg.Index), binry: binary}
+	inst := &Instance{cfg: cfg, log: log.With("instance", cfg.Index), binary: binary}
 	inst.proc = NewProcess(binary, cfg, inst.onTorLog)
 	return inst
 }
@@ -121,7 +125,10 @@ func (i *Instance) startLocked(ctx context.Context) error {
 		i.mu.Unlock()
 	}()
 
-	if err := proc.Start(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("instance %d: %w", i.cfg.Index, err)
+	}
+	if err := proc.Start(); err != nil {
 		return fmt.Errorf("instance %d: %w", i.cfg.Index, err)
 	}
 	i.log.Info("tor started", "pid", proc.Pid())
@@ -131,23 +138,32 @@ func (i *Instance) startLocked(ctx context.Context) error {
 	// cookie outlives the process that wrote it — so against a dead tor it would
 	// retry forever while holding startMu, which is the lock the restart that
 	// would fix it needs.
-	startCtx, abandon := context.WithCancel(ctx)
+	startCtx, abandon := proc.whileRunning(ctx)
 	defer abandon()
-	go func() {
-		_ = proc.Wait()
-		abandon()
-	}()
 
 	ctrl, err := Connect(startCtx, i.cfg)
 	if err != nil {
-		return fmt.Errorf("instance %d: %w", i.cfg.Index, err)
+		return i.startupError(ctx, proc, err)
 	}
 	i.mu.Lock()
+	superseded := i.ctrl
 	i.ctrl = ctrl
 	i.mu.Unlock()
+	if superseded != nil {
+		_ = superseded.Close()
+	}
 	i.log.Debug("control port authenticated")
 
-	err = WaitBootstrapped(startCtx, ctrl, bootstrapPoll, func(pct int) {
+	// Through withControl like every other command, so that one arriving from
+	// elsewhere while tor bootstraps cannot read this one's reply.
+	progress := func() (pct int, err error) {
+		err = i.withControl(startCtx, func(ctrl *Control) error {
+			pct, err = ctrl.BootstrapPercent()
+			return err
+		})
+		return pct, err
+	}
+	err = WaitBootstrapped(startCtx, progress, bootstrapPoll, func(pct int) {
 		i.mu.Lock()
 		changed := pct > i.bootstrap
 		i.bootstrap = pct
@@ -162,16 +178,40 @@ func (i *Instance) startLocked(ctx context.Context) error {
 		}
 	})
 	if err != nil {
-		return fmt.Errorf("instance %d: %w", i.cfg.Index, err)
+		return i.startupError(ctx, proc, err)
 	}
 
 	i.mu.Lock()
-	i.ready = true
+	// Stop may have run since the last poll, and what it stopped is not ready.
+	ready := i.proc == proc && proc.Running()
+	i.ready = ready
 	startedAt := i.startedAt
 	i.mu.Unlock()
+	if !ready {
+		return i.startupError(ctx, proc, ErrStopped)
+	}
 	i.log.Info("bootstrapped", "took", time.Since(startedAt).Round(time.Millisecond))
 
 	return nil
+}
+
+// startupError explains a launch that did not finish.
+//
+// Tor dying is what cancels the launch, so without this it reads as a
+// cancellation — which every caller takes for a deliberate shutdown and passes
+// over in silence.
+func (i *Instance) startupError(ctx context.Context, proc *Process, err error) error {
+	if ctx.Err() == nil && !proc.Running() {
+		return fmt.Errorf("instance %d: tor exited while starting: %w", i.cfg.Index, exitReason(proc))
+	}
+	return fmt.Errorf("instance %d: %w", i.cfg.Index, err)
+}
+
+func exitReason(proc *Process) error {
+	if err := proc.Wait(); err != nil {
+		return err
+	}
+	return errors.New("no error reported")
 }
 
 // Ready reports whether this instance has bootstrapped and is routable.
@@ -267,17 +307,19 @@ func (i *Instance) useControlLocked(ctx context.Context, fn func(*Control) error
 // the current one is missing or broken. Callers must hold ctrlMu.
 func (i *Instance) controlLocked(ctx context.Context) (*Control, error) {
 	i.mu.Lock()
-	ctrl := i.ctrl
+	ctrl, proc := i.ctrl, i.proc
 	i.mu.Unlock()
 
 	if ctrl != nil && !ctrl.Broken() {
 		return ctrl, nil
 	}
-	if !i.Running() {
+	if !proc.Running() {
 		return nil, ErrNoControl
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, controlDialTimeout)
+	alive, release := proc.whileRunning(ctx)
+	defer release()
+	dialCtx, cancel := context.WithTimeout(alive, controlDialTimeout)
 	defer cancel()
 	replacement, err := Connect(dialCtx, i.cfg)
 	if err != nil {
@@ -584,6 +626,24 @@ func (i *Instance) Stop() error {
 	return proc.Stop()
 }
 
+// Close stops the instance for good: nothing can start it again.
+//
+// Retiring needs more than Stop. A remediation may be holding this instance while
+// it waits out a backoff, and restarting it afterwards would launch a tor nobody
+// owns, on ports that by then belong to whichever instance took the index.
+func (i *Instance) Close() error {
+	i.mu.Lock()
+	i.closed = true
+	i.mu.Unlock()
+	return i.Stop()
+}
+
+func (i *Instance) isClosed() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.closed
+}
+
 // Restart stops tor, optionally wipes its state, and starts it again.
 //
 // Wiping forces a completely new identity: fresh guards, fresh circuits, no
@@ -600,6 +660,18 @@ func (i *Instance) Restart(ctx context.Context, wipeState bool) error {
 	i.startMu.Lock()
 	defer i.startMu.Unlock()
 
+	// Again under the lock, for the process a concurrent restart may have launched
+	// while this one waited. Replacing it below without stopping it would orphan a
+	// tor that still holds the ports.
+	if err := i.Stop(); err != nil {
+		return fmt.Errorf("instance %d: stop before restart: %w", i.cfg.Index, err)
+	}
+
+	if i.isClosed() {
+		// Before the wipe: the directory may already belong to whichever instance
+		// took this index.
+		return fmt.Errorf("instance %d: %w", i.cfg.Index, ErrInstanceClosed)
+	}
 	if wipeState {
 		if err := os.RemoveAll(i.cfg.DataDirectory); err != nil {
 			return fmt.Errorf("instance %d: wipe data directory: %w", i.cfg.Index, err)
@@ -611,7 +683,11 @@ func (i *Instance) Restart(ctx context.Context, wipeState bool) error {
 	// The pin goes with the old process: nothing is configured on a tor that has
 	// not started yet.
 	i.mu.Lock()
-	i.proc = NewProcess(i.binry, i.cfg, i.onTorLog)
+	if i.closed {
+		i.mu.Unlock()
+		return fmt.Errorf("instance %d: %w", i.cfg.Index, ErrInstanceClosed)
+	}
+	i.proc = NewProcess(i.binary, i.cfg, i.onTorLog)
 	i.pinnedExit = ""
 	i.mu.Unlock()
 	i.retireExit()

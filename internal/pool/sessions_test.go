@@ -49,9 +49,8 @@ func TestRequestAccounting(t *testing.T) {
 	now := time.Now()
 	s.pin("a", 1, now)
 
-	instance, ok := s.begin("a", now)
-	if !ok || instance != 1 {
-		t.Fatalf("begin returned (%d, %v), want (1, true)", instance, ok)
+	if !s.begin("a", 1, now) {
+		t.Fatal("begin should accept the instance the session is pinned to")
 	}
 
 	sess, _ := s.lookup("a")
@@ -71,7 +70,7 @@ func TestRequestAccounting(t *testing.T) {
 		t.Errorf("Failures = %d, want 0", sess.Failures)
 	}
 
-	s.begin("a", now)
+	s.begin("a", 1, now)
 	s.finish("a", 0, 0, true)
 	sess, _ = s.lookup("a")
 	if sess.Failures != 1 {
@@ -81,7 +80,7 @@ func TestRequestAccounting(t *testing.T) {
 
 func TestBeginOnUnknownSession(t *testing.T) {
 	s := newSessions(time.Minute, 100)
-	if _, ok := s.begin("ghost", time.Now()); ok {
+	if s.begin("ghost", 1, time.Now()) {
 		t.Error("begin should report failure for an unpinned key")
 	}
 	// finish on an unknown key must not panic.
@@ -111,7 +110,7 @@ func TestSweepKeepsSessionsWithTrafficInFlight(t *testing.T) {
 	s := newSessions(time.Minute, 100)
 	past := time.Now().Add(-2 * time.Minute)
 	s.pin("busy", 1, past)
-	s.begin("busy", past)
+	s.begin("busy", 1, past)
 
 	if n := s.sweep(time.Now()); n != 0 {
 		t.Errorf("sweep removed %d, want 0 while a request is active", n)

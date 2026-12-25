@@ -170,7 +170,7 @@ func newProxyServer(t *testing.T, router Router) *Server {
 // newOpenProxyServer is newProxyServer with AUTH_DISABLED set. The verifier is
 // still supplied, exactly as the binary supplies it, so the test covers the
 // listener consulting the flag rather than a server built without a verifier.
-func newOpenProxyServer(t *testing.T, router Router) *Server {
+func newOpenProxyServer(t testing.TB, router Router) *Server {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.AuthDisabled = true
