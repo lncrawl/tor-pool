@@ -4,11 +4,11 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-27
 
 ### Security
 
-- **Other websites can no longer drive an open pool through your browser.** With `AUTH_DISABLED`, which `compose.yml` sets, any page you had open could resize the pool, restart instances or read the session table. Cross-site requests are now refused, and an open pool answers only to an address, `localhost`, a name without a dot or one listed in the new `ALLOWED_HOSTS`. **If you reach an open pool under a domain name, add it to `ALLOWED_HOSTS`.**
+- **Other websites can no longer drive an open pool through your browser.** With `AUTH_DISABLED`, which `compose.yml` sets, any page you had open could resize the pool, restart instances or read the session table. Cross-site requests are now refused, and an open pool answers only to an address, `localhost`, a name without a dot or one listed in the new `ALLOWED_HOSTS`. **If you reach an open pool under a domain name, add it to `ALLOWED_HOSTS`.** So does a reverse proxy that serves plain HTTP and rewrites `Host`, with authentication on or off.
 - **Nothing issued while `AUTH_DISABLED` is set works after it is cleared.** A session from the login endpoint used to stay valid for `LOGIN_TTL`, and a token forever. Sessions now die with the process and `POST /api/tokens` answers `409` until authentication is on.
 - **The HTTP proxy limits the size of response headers.** A site reached over plain HTTP, or the exit relay in front of it, could make the pool buffer without end.
 - **`compose.yml` no longer falls back to `admin` / `admin`.** An unset `ADMIN_PASSWORD` generates one and prints it once, as the binary always did, and the sign-in form no longer suggests `admin`. **If you signed in with the default, set `ADMIN_PASSWORD` or read the new one from the log.**
@@ -155,6 +155,7 @@ The first release with notes. The earlier `v0.0.x` tags were created automatical
 - Retired instances no longer leave their per-instance counters behind, a resize honours `SPAWN_STAGGER`, `POST /api/instances/{id}/drain` answers 404 for an instance that does not exist, and `?newnym=1` is accepted alongside `?newnym=true`.
 - Fixed data races on an instance's process handle during a restart, and on the NEWNYM cooldown timestamp.
 
+[0.5.0]: https://github.com/lncrawl/tor-pool/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/lncrawl/tor-pool/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lncrawl/tor-pool/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lncrawl/tor-pool/compare/v0.2.0...v0.3.0
