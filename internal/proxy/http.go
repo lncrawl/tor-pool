@@ -24,6 +24,16 @@ const httpIdleTimeout = 2 * time.Minute
 // own server does by default.
 const maxRequestHeader = http.DefaultMaxHeaderBytes
 
+// maxResponseHeader bounds one response's status line and headers, interim
+// responses included. http.ReadResponse sets no limit of its own, so without
+// this any origin reached over plain HTTP, or an exit relay answering for one,
+// decides how much this process buffers.
+const maxResponseHeader = http.DefaultMaxHeaderBytes
+
+// errResponseHeaderTooLarge is an origin that sent more than maxResponseHeader
+// before finishing its headers.
+var errResponseHeaderTooLarge = errors.New("response headers exceed the limit")
+
 // responseTimeout bounds how long an origin may take to start answering. Generous,
 // since a slow answer over tor is ordinary; without it one that never comes holds
 // the client, the goroutine and the tor stream for good.
@@ -204,7 +214,10 @@ func clientBodyFailed(req *http.Request) bool {
 
 // httpUpstream is one connection to an origin server through a tor instance.
 type httpUpstream struct {
-	conn     net.Conn
+	conn net.Conn
+	// limit sits under reader and is what a response's headers are counted
+	// against. It is lifted again for the body, which is streamed, not held.
+	limit    *io.LimitedReader
 	reader   *bufio.Reader
 	instance int
 	target   string
@@ -231,9 +244,11 @@ func (s *Server) dialUpstream(
 		s.reportDialFailure(instance, key, t, err)
 		return nil, err
 	}
+	limit := &io.LimitedReader{R: conn, N: math.MaxInt64}
 	return &httpUpstream{
 		conn:     conn,
-		reader:   bufio.NewReader(conn),
+		limit:    limit,
+		reader:   bufio.NewReader(limit),
 		instance: instance,
 		target:   t.String(),
 		latency:  time.Since(start),
@@ -264,6 +279,12 @@ func (s *Server) exchange(
 	resp, reason, err := roundTrip(up, req)
 	if err != nil {
 		s.log.Debug("http exchange failed", "session", key, "reason", reason, "error", err)
+		if errors.Is(err, errResponseHeaderTooLarge) {
+			// What the origin sent, not how the instance carried it.
+			s.router.Finish(key, Outcome{Instance: up.instance, Failed: true})
+			writeHTTPError(client, http.StatusBadGateway, "the destination's response headers are too large")
+			return exchangeResult{}
+		}
 		// An origin closing an idle connection is routine, and the request that
 		// finds out is not evidence against the instance.
 		stale := up.used && !up.answering()
@@ -312,9 +333,15 @@ func roundTrip(up *httpUpstream, req *http.Request) (resp *http.Response, reason
 	if err := up.conn.SetReadDeadline(time.Now().Add(responseTimeout)); err != nil {
 		return nil, "response_read_error", err
 	}
+	// Set once, outside the loop, so a run of interim responses shares the
+	// allowance with the answer they precede.
+	up.limit.N = maxResponseHeader
 	for {
 		resp, err = http.ReadResponse(up.reader, req)
 		if err != nil {
+			if up.limit.N <= 0 {
+				return nil, "response_header_too_large", errResponseHeaderTooLarge
+			}
 			return nil, "response_read_error", err
 		}
 		// An interim response is not the answer. Passing one on as though it were
@@ -323,6 +350,7 @@ func roundTrip(up *httpUpstream, req *http.Request) (resp *http.Response, reason
 			break
 		}
 	}
+	up.limit.N = math.MaxInt64
 	if err := up.conn.SetReadDeadline(time.Time{}); err != nil {
 		return nil, "response_read_error", err
 	}

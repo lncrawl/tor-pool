@@ -21,19 +21,23 @@ services:
       # dashboard shows an "auth disabled" tag where sign-out normally is.
       AUTH_DISABLED: '${AUTH_DISABLED:-true}'
 
-      # The dashboard login, used once AUTH_DISABLED is false. admin / admin
-      # unless you set one, so change it in the same breath as widening
-      # API_PUBLISH. Set it to nothing at all (ADMIN_PASSWORD=) and the first boot
-      # generates one instead and prints it once to this container's log, which is
-      # the safe default for a host that is reachable from anywhere. A password
-      # set here is never written to disk.
+      # The dashboard login, used once AUTH_DISABLED is false. Leave the password
+      # unset and the first boot generates one and prints it once to this
+      # container's log. Set ADMIN_PASSWORD to choose your own, which is never
+      # written to disk. There is no default password: one that every copy of this
+      # file shares is the first thing anyone tries.
       #
       # These are provisioned even while authentication is off, so turning it on
       # is a restart and not a second round of setup.
-      #
-      # Hence `-` and not `:-` below, which would turn an empty value back into admin.
       ADMIN_USER: '${ADMIN_USER:-admin}'
-      ADMIN_PASSWORD: '${ADMIN_PASSWORD-admin}'
+      ADMIN_PASSWORD: '${ADMIN_PASSWORD:-}'
+
+      # Hostnames the API answers to while AUTH_DISABLED is on, comma separated.
+      # An address, localhost and a name with no dot in it (a compose service
+      # name) need no entry, so this is only for reaching an open pool under a
+      # full domain name. It is what stops a web page from pointing its own name
+      # at this pool and reading it through your browser.
+      ALLOWED_HOSTS: '${ALLOWED_HOSTS:-}'
 
       # A fixed proxy credential, for provisioning from files instead of the
       # dashboard. Must start with tp_. Empty means the first boot issues one and

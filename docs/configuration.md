@@ -51,15 +51,30 @@ Credentials are still generated, logged and stored on first boot while the flag 
 removing it is a restart rather than a second round of setup — the password and bootstrap
 token printed at that first boot are the ones that will work. Startup prints a banner
 saying checking is off, and the dashboard header shows an `auth disabled` tag in place of the
-sign-out control. The Tokens tab is hidden, since nothing would check what it issued — the
-tokens themselves are still stored and start working the moment the flag goes.
+sign-out control. The Tokens tab is hidden and `POST /api/tokens` answers `409`: nobody was
+verified, so the request could be anyone's, and a token would still be there after the flag
+goes. Tokens issued before the flag was set are kept and start working again when it goes.
+A session from the login endpoint does not: it is signed with a key that lasts only as long
+as the process.
+
+An open API has no credential for a hostile web page to be missing, so two checks stand in
+for one. A request a browser marks as coming from another site is refused. And the API
+answers only when the `Host` header is an address, `localhost`, a name without a dot (a
+compose service name) or a name listed in `ALLOWED_HOSTS`, which is what stops a page from
+pointing its own hostname at the pool and reading it as same-origin. Set
+`ALLOWED_HOSTS=pool.lan` to reach an open pool under a domain name, or `*` to answer to any.
+`/health`, `/metrics` and the dashboard's files are not subject to it. The cross-site check
+stays on with authentication enabled, where it protects the login endpoint; a reverse proxy
+that rewrites `Host` and serves plain HTTP needs its public name in `ALLOWED_HOSTS` for the
+dashboard to pass it.
 
 `ADMIN_USER` and `ADMIN_PASSWORD` are the dashboard login. Leaving the password unset is
 a real option rather than an insecure one: the first boot generates a 128-bit password,
 prints it once, and stores only its digest — which is safe precisely because a random
 password of that size is not a dictionary target. A password you supply is compared in
 memory and never written anywhere, so nothing on disk can be attacked offline. The
-trade-off is that a generated one only survives while `DATA_DIR` does.
+trade-off is that a generated one only survives while `DATA_DIR` does. A password that is
+short, or the same as the username, is accepted and reported at every boot.
 
 Changing either variable invalidates every dashboard session immediately, which is what
 you want after a credential is exposed and is why there is no separate "sign out
@@ -73,7 +88,8 @@ proxy every caller shares the proxy's address, so the limit becomes global — s
 higher there, or accept that one attacker can lock out the operator.
 
 `PROXY_TOKEN` fixes a proxy credential in configuration, for deployments provisioned from
-files rather than by hand. It is verified like any minted token but never persisted,
+files rather than by hand. Make it long and random: nothing limits guesses at a proxy
+token, and a short one is reported at every boot. It is verified like any minted token but never persisted,
 because the environment is authoritative: seeding it into the store would leave a stale
 value working after the variable changed. Everything else is minted in the dashboard,
 where a token can also be revoked individually — which is the reason tokens exist rather

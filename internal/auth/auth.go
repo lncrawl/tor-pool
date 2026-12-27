@@ -17,6 +17,7 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -50,6 +51,15 @@ const (
 	// adminPasswordBytes is the size of a generated admin password. 128 bits is
 	// what makes storing its digest safe, since it is not a dictionary target.
 	adminPasswordBytes = 16
+
+	// minAdminPasswordLen and minEnvTokenChars are where a credential the
+	// operator chose stops being reported as weak. A warning and not a refusal:
+	// the limiter makes a short password slow to guess, and a pool that will not
+	// boot after an upgrade is a worse outcome than one that says so every boot.
+	// Nothing limits guesses at a proxy token, though, which is why its floor is
+	// the higher one.
+	minAdminPasswordLen = 8
+	minEnvTokenChars    = 16
 )
 
 // Errors callers are expected to distinguish. Everything else is wrapped.
@@ -75,6 +85,9 @@ var (
 	// ErrEnvToken is an attempt to revoke the token supplied through
 	// PROXY_TOKEN, which is configuration and changes by restart.
 	ErrEnvToken = errors.New("token comes from the environment")
+
+	// ErrAuthDisabled is an attempt to issue a token while AUTH_DISABLED is set.
+	ErrAuthDisabled = errors.New("authentication is disabled")
 )
 
 // Identity is a verified caller.
@@ -231,7 +244,20 @@ func Open(cfg *config.Config, events *stats.EventLog, log *slog.Logger) (*Auth, 
 		return nil, Bootstrap{}, err
 	}
 
+	if a.disabled {
+		// Sign with a key that dies with this process. Login answers anyone while
+		// the flag is set, so a JWT signed with the stored key would be an operator
+		// session nobody authenticated, and it would still verify for the rest of
+		// LOGIN_TTL after the flag is cleared. The stored key is left as it is, for
+		// the boot that turns checking back on.
+		key := make([]byte, jwtKeyBytes)
+		if _, err := rand.Read(key); err != nil {
+			return nil, Bootstrap{}, fmt.Errorf("generate signing key: %w", err)
+		}
+		a.jwtKey = key
+	}
 	a.pv = passwordVersion(a.jwtKey, a.adminDigest)
+	a.warnWeak(cfg)
 
 	if cfg.ProxyToken != "" {
 		// The prefix is load-bearing, not cosmetic: API dispatch tells a token
@@ -265,6 +291,24 @@ func Open(cfg *config.Config, events *stats.EventLog, log *slog.Logger) (*Auth, 
 	}
 
 	return a, boot, nil
+}
+
+// warnWeak reports credentials the operator chose that are easy to guess.
+//
+// Silent while authentication is off: nothing checks them then, and the boot
+// that turns checking on is the one where the warning can be acted on.
+func (a *Auth) warnWeak(cfg *config.Config) {
+	if a.disabled {
+		return
+	}
+	if pw := cfg.AdminPassword; pw != "" && (len(pw) < minAdminPasswordLen || pw == cfg.AdminUser) {
+		a.log.Warn("ADMIN_PASSWORD is easy to guess",
+			"advice", "set a longer one, or leave it empty to have one generated")
+	}
+	if t := cfg.ProxyToken; looksLikeToken(t) && len(t)-len(tokenPrefix) < minEnvTokenChars {
+		a.log.Warn("PROXY_TOKEN is short, and nothing limits guesses at it",
+			"advice", "use a long random value, or leave it empty and issue tokens in the dashboard")
+	}
 }
 
 // Disabled reports whether AUTH_DISABLED switched every check off.
@@ -454,7 +498,14 @@ func (a *Auth) Ticket(bearer string) (ticket string, ttl time.Duration, err erro
 }
 
 // Mint issues a token. The secret is returned once here and never stored.
+//
+// Refused while authentication is disabled. Nobody was verified, so the request
+// could be anyone's, and unlike everything else an open pool hands out, a token
+// is still there after the flag is cleared.
 func (a *Auth) Mint(name string, scope Scope) (secret string, info TokenInfo, err error) {
+	if a.disabled {
+		return "", TokenInfo{}, ErrAuthDisabled
+	}
 	name = strings.TrimSpace(name)
 	switch {
 	case name == "":

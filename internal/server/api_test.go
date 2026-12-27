@@ -54,6 +54,12 @@ func newTestServerWith(t *testing.T, adjust func(*config.Config)) *testServer {
 	}
 	log := slog.New(slog.DiscardHandler)
 
+	// The credentials are issued with authentication on whatever the test asked
+	// for, because that is the only time a token can be: a store an operator
+	// later switches off still holds the ones made before.
+	disabled := cfg.AuthDisabled
+	cfg.AuthDisabled = false
+
 	fleet := tor.NewFleet(tor.FleetOptions{
 		Size:           0,
 		Binary:         "tor",
@@ -73,6 +79,12 @@ func newTestServerWith(t *testing.T, adjust func(*config.Config)) *testServer {
 	token, _, err := credentials.Mint("proxy-only", auth.ScopeProxy)
 	if err != nil {
 		t.Fatalf("mint: %v", err)
+	}
+	if disabled {
+		cfg.AuthDisabled = true
+		if credentials, _, err = auth.Open(&cfg, stats.NewEventLog(16), log); err != nil {
+			t.Fatalf("auth.Open with AUTH_DISABLED: %v", err)
+		}
 	}
 
 	return &testServer{
@@ -104,7 +116,9 @@ func newRequest(method, path, body string) *http.Request {
 	if body != "" {
 		reader = strings.NewReader(body)
 	}
-	return httptest.NewRequest(method, path, reader)
+	// An address literal, because httptest's default host is a public name and
+	// an open pool refuses those.
+	return httptest.NewRequest(method, "http://127.0.0.1:8080"+path, reader)
 }
 
 func serve(s *testServer, req *http.Request) *httptest.ResponseRecorder {

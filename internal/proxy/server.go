@@ -87,6 +87,49 @@ type Server struct {
 
 	mu        sync.Mutex
 	listeners []net.Listener
+
+	dead deadTargets
+}
+
+// maxDeadTargets bounds the destinations deadTargets remembers. Callers choose
+// the destinations, so they also choose how many there are.
+const maxDeadTargets = 1024
+
+// deadTargets remembers which destinations an instance has already been scored
+// for failing to reach.
+//
+// Tor answering "host unreachable" or "connection refused" is the exit reporting
+// on the destination, and one that is simply down says so on every try. Scoring
+// each try let a client retrying one dead link quarantine a healthy instance.
+// The first failure per destination still counts, because an exit that cannot
+// resolve anything fails for every name and has to be noticed.
+type deadTargets struct {
+	mu   sync.Mutex
+	seen map[deadTarget]time.Time
+}
+
+type deadTarget struct {
+	instance int
+	target   string
+}
+
+// scored reports whether this failure was already counted inside the window,
+// and records it if not.
+func (d *deadTargets) scored(instance int, target string, now time.Time, window time.Duration) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	key := deadTarget{instance: instance, target: target}
+	if at, ok := d.seen[key]; ok && now.Sub(at) < window {
+		return true
+	}
+	if d.seen == nil || len(d.seen) >= maxDeadTargets {
+		// Dropped whole and not scanned for a victim. Forgetting only means a
+		// destination can be scored once more.
+		d.seen = make(map[deadTarget]time.Time)
+	}
+	d.seen[key] = now
+	return false
 }
 
 // NewServer builds the proxy listeners. Nothing binds until Start.
@@ -327,7 +370,9 @@ func (s *Server) sampleExitSoon(instance int) {
 // instead of hopping instances on every request.
 func (s *Server) sessionKey(supplied string, conn net.Conn) string {
 	if supplied != "" {
-		return truncateKey(supplied)
+		// The SOCKS5 wire format already caps a username, but the HTTP path
+		// has no such limit.
+		return pool.BoundKey(supplied)
 	}
 	switch s.cfg.DefaultSession {
 	case config.SessionShared:
@@ -339,15 +384,6 @@ func (s *Server) sessionKey(supplied string, conn net.Conn) string {
 	default:
 		return "ip-" + remoteHost(conn)
 	}
-}
-
-// truncateKey bounds a caller-supplied key. The SOCKS5 wire format already caps
-// a username at 255 bytes, but the HTTP path has no such limit.
-func truncateKey(key string) string {
-	if len(key) > maxSessionKeyLen {
-		return key[:maxSessionKeyLen]
-	}
-	return key
 }
 
 func randomSuffix() string {
@@ -380,18 +416,33 @@ func (s *Server) reportDialFailure(instance int, key string, t target, err error
 	s.log.Info("upstream dial failed",
 		"session", key, "instance", instance, "target", t.String(), "error", err)
 
-	if unroutableTarget(t) {
+	var upstreamErr *UpstreamError
+	refused := errors.As(err, &upstreamErr)
+
+	switch {
+	case unroutableTarget(t):
 		s.log.Warn("destination is unroutable through tor, not scored against the instance",
 			"session", key, "instance", instance, "target", t.String())
-	} else {
-		var upstreamErr *UpstreamError
+
+	case refused && blamesDestination(upstreamErr.Code) &&
+		s.dead.scored(instance, t.String(), time.Now(), s.cfg.FailureWindow):
+		s.log.Debug("destination already scored against the instance, not scored again",
+			"session", key, "instance", instance, "target", t.String())
+
+	default:
 		reason := "dial_error"
-		if errors.As(err, &upstreamErr) {
+		if refused {
 			reason = "socks_" + strings.ReplaceAll(socksReplyText(upstreamErr.Code), " ", "_")
 		}
 		s.router.RecordTransportFailure(instance, reason)
 	}
 	s.router.Finish(key, Outcome{Instance: instance, Failed: true})
+}
+
+// blamesDestination reports whether a SOCKS reply is the exit describing the
+// destination and not the path to it.
+func blamesDestination(code byte) bool {
+	return code == replyHostUnreachable || code == replyConnectionRefused
 }
 
 // unroutableTarget reports whether tor could never have reached a destination
@@ -403,7 +454,8 @@ func (s *Server) reportDialFailure(instance int, key string, t target, err error
 func unroutableTarget(t target) bool {
 	ip, err := netip.ParseAddr(t.host)
 	if err != nil {
-		return false
+		// A name too long for the SOCKS5 wire format was never sent to tor at all.
+		return len(t.host) > maxDomainLen
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast()

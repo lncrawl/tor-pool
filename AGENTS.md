@@ -153,11 +153,19 @@ isn't.
     dashboard asks `/api/auth/status` and must gate the stream on "nothing to connect with",
     not on "no token" — that mistake leaves a reachable pool showing a permanent
     "reconnecting".
-17. **The credential is a header, never a cookie.** That is the only reason no CSRF defence
-    exists in `internal/server` and none is needed — every mutating endpoint becomes
-    cross-site triggerable the day someone adds a "remember me" cookie. It is also no
-    substitute for TLS: nothing here encrypts, so the loopback-publishing guidance in the
-    README and `compose.yml` stays.
+17. **The credential is a header, never a cookie, and that covers less than it looks.** A
+    header keeps another site from acting as a signed-in operator, and a "remember me"
+    cookie would undo that for every mutating endpoint at once. It does nothing where no
+    header is asked for: the login endpoint, and every endpoint under `AUTH_DISABLED`,
+    which is what `compose.yml` ships. `Server.protect` covers those two. It refuses a
+    request a browser marks as cross-site, and it makes an open pool answer only to a
+    `Host` that is an address, `localhost`, a name without a dot or one in `ALLOWED_HOSTS`,
+    because a page that re-points its own hostname at the pool is same-origin and passes
+    the first check. Do not apply the `Host` check with authentication on, where it would
+    break every pool behind a domain name for nothing, or to `/health` and `/metrics`,
+    which orchestrators reach by names of their own. None of this is a substitute for TLS:
+    nothing here encrypts, so the loopback-publishing guidance in the README and
+    `compose.yml` stays.
 18. **A refused credential is logged, never recorded as an event.** The event ring is bounded,
     so one entry per rejected proxy connection lets anyone flush the audit history in seconds,
     precisely when it matters — and every rejection would serialise through the mutex the
@@ -204,6 +212,25 @@ isn't.
 24. **A retired instance never starts again.** Its index and ports go to a successor, so a restart
     that outlives the retirement would leave two processes on one block. `Close`, not `Stop`, is
     what retires one, and the index stays reserved until its process has exited.
+
+25. **Nothing an open pool hands out may outlive `AUTH_DISABLED`.** Login answers anyone
+    while the flag is set, so its JWTs are signed with a key that dies with the process,
+    and `Mint` refuses outright. Signed with the stored key, such a JWT was an operator
+    session for the rest of `LOGIN_TTL` after the flag was cleared, and nothing listed it.
+    The credentials the process generates for itself at first boot are the exception,
+    because no caller chose them.
+26. **Whatever an untrusted party sends is bounded before it is held.** Request headers,
+    request bodies and session keys from a client; response headers from an origin, which
+    over plain HTTP is whatever the exit relay says it is. `http.ReadRequest` and
+    `http.ReadResponse` set no limit of their own, so each read sits on an
+    `io.LimitedReader` that is reset per message and lifted for the body, which is
+    streamed. An origin over the limit is the origin's fault and is not scored.
+27. **A destination that is down is scored against an instance once per window, not once
+    per try.** "Host unreachable" and "connection refused" are the exit describing the
+    destination, and a client retrying one dead link produced three consecutive failures
+    and a quarantine. The first failure per destination still counts, because an exit
+    that cannot resolve anything fails for every name and has to be noticed. Replies about
+    the path, a general failure or a timeout, count every time.
 
 ## Skills
 

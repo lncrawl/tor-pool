@@ -96,6 +96,16 @@ type Config struct {
 	LoginTTL       time.Duration
 	LoginRateLimit int
 
+	// AllowedHosts names the hostnames the API answers to while AuthDisabled is
+	// set, comma separated. An address literal, localhost and a name without a dot
+	// need no entry.
+	//
+	// It exists because an open API has no credential for a hostile web page to be
+	// missing: a page whose own name is re-pointed at this pool is same-origin as
+	// far as the browser can tell, and the Host header is the one place the name it
+	// used still shows. A string and not a slice, so Config stays comparable.
+	AllowedHosts string
+
 	// Sessions
 	SessionTTL     time.Duration
 	DefaultSession SessionSource
@@ -328,6 +338,7 @@ func loadFrom(look lookupFunc) (Config, error) {
 	collect(envString(look, "PROXY_TOKEN", &c.ProxyToken))
 	collect(envDuration(look, "LOGIN_TTL", &c.LoginTTL))
 	collect(envInt(look, "LOGIN_RATE_LIMIT", &c.LoginRateLimit))
+	collect(envString(look, "ALLOWED_HOSTS", &c.AllowedHosts))
 
 	collect(envDuration(look, "SESSION_TTL", &c.SessionTTL))
 	collect(envSessionSource(look, "DEFAULT_SESSION", &c.DefaultSession))

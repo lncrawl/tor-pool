@@ -12,10 +12,6 @@ import (
 	"github.com/lncrawl/tor-pool/internal/auth"
 )
 
-// maxCredentialBody bounds the two endpoints that accept a body from a caller who
-// may not be authenticated yet.
-const maxCredentialBody = 4 << 10
-
 // guard wraps a handler with the check its route declared.
 //
 // A route with no scope is public, and only /health, /metrics and the login
@@ -115,7 +111,7 @@ type loginResponse struct {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxCredentialBody)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
 		http.Error(w, `body must be {"user": "...", "password": "..."}`, http.StatusBadRequest)
 		return
 	}
@@ -185,12 +181,17 @@ func (s *Server) handleTokens(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleMintToken(w http.ResponseWriter, r *http.Request) {
 	var req mintRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxCredentialBody)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
 		http.Error(w, `body must be {"name": "...", "scope": "proxy"|"admin"}`, http.StatusBadRequest)
 		return
 	}
 	secret, info, err := s.auth.Mint(req.Name, req.Scope)
-	if err != nil {
+	switch {
+	case errors.Is(err, auth.ErrAuthDisabled):
+		http.Error(w, "tokens cannot be issued while AUTH_DISABLED is set: unset it, restart and sign in",
+			http.StatusConflict)
+		return
+	case err != nil:
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

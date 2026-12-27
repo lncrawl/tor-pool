@@ -24,6 +24,10 @@ concurrency:
   group: rebuild
   cancel-in-progress: false
 
+# What a job gets unless it asks for more. The two that publish ask below.
+permissions:
+  contents: read
+
 jobs:
   # ---------------------------------------------------------------- edge
   verify-edge:
@@ -69,9 +73,13 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Rebuilding release $tag" >> "$GITHUB_STEP_SUMMARY"
 
+      # Through the environment, so the tag is an argument by the time the shell
+      # sees it and never part of the script.
       - name: Split the version
         id: parts
-        run: ./.github/version-parts.sh '${{ steps.release.outputs.tag }}' >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: ./.github/version-parts.sh "$TAG" >> "$GITHUB_OUTPUT"
 
   verify-latest:
     needs: target

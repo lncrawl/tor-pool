@@ -210,6 +210,7 @@ Everything is an environment variable. The common ones:
 | `ADMIN_PASSWORD` | generated | Dashboard password |
 | `PROXY_TOKEN` | generated | A fixed proxy token; must start with `tp_` |
 | `AUTH_DISABLED` | `false` | Turn off every credential check. `compose.yml` sets it to `true` |
+| `ALLOWED_HOSTS` | none | Domain names an open pool's API answers to. Addresses, `localhost` and compose service names need no entry |
 | `SESSION_TTL` | 10m | Forget a session after this long idle |
 | `EXIT_TTL` | 3h | Replace an unused instance's exit after this long; `0` turns it off |
 | `PIN_EXIT_RELAY` | `false` | Lock each instance to one exit relay |
@@ -253,6 +254,9 @@ Requests carry `Authorization: Bearer <token>`. Full reference with examples:
   bandwidth, the session table and control of the pool. The container cannot tell whether
   it is exposed, so it only warns. `curl localhost:8080/api/auth/status` shows whether
   authentication is on.
+- **Other websites cannot drive the API through your browser.** Cross-site requests are
+  refused, and an open pool answers only to an address, `localhost`, a name without a dot
+  or one listed in `ALLOWED_HOSTS`. A script or `curl` is not affected.
 - **Give clients a `proxy` token, not an `admin` one.** It carries traffic and manages
   sessions, but cannot resize the pool or restart instances.
 - **A session key is not a boundary.** Any valid token may use any key, so sessions

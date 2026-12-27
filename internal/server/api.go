@@ -3,9 +3,9 @@
 //
 // Everything under /api/ requires a credential; /health, /metrics, the login and
 // status endpoints and the dashboard's static assets do not. Authentication is a
-// Bearer header and never a cookie, which is what makes the mutating endpoints
-// immune to cross-site requests — there is no CSRF defence here, and none is
-// needed as long as that holds.
+// Bearer header and never a cookie, which keeps another site from acting as a
+// signed-in operator. Where no header is asked for, the login endpoint and
+// everything under AUTH_DISABLED, protect is the defence instead.
 //
 // AUTH_DISABLED removes the requirement everywhere at once. The route table still
 // declares a scope for every endpoint and the guard still runs; it is
@@ -20,6 +20,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -37,6 +38,13 @@ import (
 // same text: the existence check here and the one inside the pool race with a
 // resize, and a distinct value would make the loser of that race a 500.
 var errNoSuchInstance = pool.ErrNoSuchInstance
+
+// maxBody bounds every request body the API reads. None of them is more than a
+// few fields, and a caller holding only a proxy token can send one.
+const maxBody = 4 << 10
+
+// maxFailureReason bounds the free text a failure report carries.
+const maxFailureReason = 256
 
 // Server serves the API and dashboard.
 type Server struct {
@@ -159,7 +167,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(pattern, s.guard(rt))
 	}
 	s.mountDashboard(mux)
-	return mux
+	return s.protect(mux)
 }
 
 func boolErr(ok bool) error {
@@ -246,7 +254,7 @@ func (s *Server) handlePoolResize(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Size int `json:"size"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&body); err != nil {
 		http.Error(w, `body must be {"size": N}`, http.StatusBadRequest)
 		return
 	}
@@ -421,8 +429,13 @@ type sessionView struct {
 	SessionPort int `json:"session_port,omitempty"`
 }
 
+// sessionKey reads the key a session route was addressed with, bounded the way
+// the listeners bound it. A longer one is cut rather than refused, so a caller
+// whose proxy username was cut still reaches the session it made.
+func sessionKey(r *http.Request) string { return pool.BoundKey(r.PathValue("key")) }
+
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.pool.Session(r.PathValue("key"))
+	sess, ok := s.pool.Session(sessionKey(r))
 	if !ok {
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
@@ -435,7 +448,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
+	key := sessionKey(r)
 	// A flag is a flag: "1", "yes" and "on" all clearly mean the same thing as
 	// "true", and silently ignoring them made rotation look like it had no
 	// newnym option at all.
@@ -478,7 +491,7 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 // the report is still evidence, and answering 400 would discard the only signal
 // that catches soft blocks over a spelling.
 func (s *Server) handleSessionFailure(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
+	key := sessionKey(r)
 
 	var body struct {
 		Kind string `json:"kind"`
@@ -487,12 +500,19 @@ func (s *Server) handleSessionFailure(w http.ResponseWriter, r *http.Request) {
 		// existed, and every deployed caller sends it.
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	// Bounded, and a report cut short by the bound decodes to nothing and is
+	// counted as "other", the same as a body that was never valid.
+	_ = json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&body)
 
 	kind := classifyFailure(body.Kind, body.Reason)
 	reason := body.Reason
 	if reason == "" {
 		reason = body.Kind
+	}
+	// The reason reaches the log and the event ring, which hold it for as long
+	// as they hold anything.
+	if len(reason) > maxFailureReason {
+		reason = reason[:maxFailureReason]
 	}
 
 	instance, ok := s.pool.ReportFailure(key, kind, reason)
@@ -528,7 +548,7 @@ func classifyFailure(kind, reason string) pool.FailureKind {
 }
 
 func (s *Server) handleSessionDrop(w http.ResponseWriter, r *http.Request) {
-	if !s.pool.DropSession(r.PathValue("key")) {
+	if !s.pool.DropSession(sessionKey(r)) {
 		http.Error(w, "no such session", http.StatusNotFound)
 		return
 	}

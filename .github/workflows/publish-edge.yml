@@ -20,6 +20,9 @@ concurrency:
   group: edge
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   edge:
     uses: ./.github/workflows/build-image.yml

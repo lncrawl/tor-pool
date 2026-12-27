@@ -32,6 +32,21 @@ type Session struct {
 	Active    int       `json:"active"`
 }
 
+// MaxSessionKeyLen is the longest key a session may have. It is the SOCKS5
+// protocol's own ceiling, a username length being one byte, and every other way
+// a key arrives is held to it so one caller has one key whichever way it came.
+const MaxSessionKeyLen = 255
+
+// BoundKey cuts a caller-supplied key to MaxSessionKeyLen.
+//
+// The table bounds how many keys there are; this bounds how much each one holds.
+func BoundKey(key string) string {
+	if len(key) > MaxSessionKeyLen {
+		return key[:MaxSessionKeyLen]
+	}
+	return key
+}
+
 // unpinned is where a session without a pinning is.
 const unpinned = -1
 

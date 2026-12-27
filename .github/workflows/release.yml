@@ -21,6 +21,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# What a job gets unless it asks for more. The two that publish ask below.
+permissions:
+  contents: read
+
 jobs:
   prepare:
     runs-on: ubuntu-latest

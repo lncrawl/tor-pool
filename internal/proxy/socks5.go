@@ -38,21 +38,14 @@ const (
 	replySuccess             = 0x00
 	replyGeneralFailure      = 0x01
 	replyHostUnreachable     = 0x04
+	replyConnectionRefused   = 0x05
 	replyCommandNotSupported = 0x07
 	replyAddrNotSupported    = 0x08
 )
 
-const (
-	// maxSessionKeyLen is the SOCKS5 protocol's own ceiling: the username
-	// length is a single byte, so a key can never exceed 255 bytes. Session
-	// keys are untrusted input and this is the only bound the wire format gives
-	// us.
-	maxSessionKeyLen = 255
-
-	// maxDomainLen is the same single-byte limit applied to a destination
-	// hostname. Same number, unrelated concept.
-	maxDomainLen = 255
-)
+// maxDomainLen is the SOCKS5 protocol's own ceiling on a destination hostname,
+// whose length is a single byte.
+const maxDomainLen = 255
 
 // target is a destination as the client asked for it.
 //

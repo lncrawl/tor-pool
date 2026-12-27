@@ -4,6 +4,22 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
+## [Unreleased]
+
+### Security
+
+- **Other websites can no longer drive an open pool through your browser.** With `AUTH_DISABLED`, which `compose.yml` sets, any page you had open could resize the pool, restart instances or read the session table. Cross-site requests are now refused, and an open pool answers only to an address, `localhost`, a name without a dot or one listed in the new `ALLOWED_HOSTS`. **If you reach an open pool under a domain name, add it to `ALLOWED_HOSTS`.**
+- **Nothing issued while `AUTH_DISABLED` is set works after it is cleared.** A session from the login endpoint used to stay valid for `LOGIN_TTL`, and a token forever. Sessions now die with the process and `POST /api/tokens` answers `409` until authentication is on.
+- **The HTTP proxy limits the size of response headers.** A site reached over plain HTTP, or the exit relay in front of it, could make the pool buffer without end.
+- **`compose.yml` no longer falls back to `admin` / `admin`.** An unset `ADMIN_PASSWORD` generates one and prints it once, as the binary always did, and the sign-in form no longer suggests `admin`. **If you signed in with the default, set `ADMIN_PASSWORD` or read the new one from the log.**
+- **A short `ADMIN_PASSWORD` or `PROXY_TOKEN` is reported at every boot.** Both are still accepted.
+- **API request bodies and session keys are bounded**, and responses forbid framing and content sniffing.
+- **Workflow jobs get read-only tokens** unless they publish.
+
+### Fixed
+
+- **A destination that is down no longer quarantines a healthy instance.** Retrying one dead link counted against the exit on every try; it now counts once per `FAILURE_WINDOW`.
+
 ## [0.4.1] - 2026-12-25
 
 ### Security

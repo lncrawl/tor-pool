@@ -2,6 +2,7 @@ package pool
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -220,5 +221,18 @@ func TestListIsOrderedByKey(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("list() = %v, want %v", got, want)
 		}
+	}
+}
+
+// The table bounds how many keys there are. A key reaching it through the API
+// has no wire format to bound its length, so this is what does.
+func TestBoundKeyCutsToTheWireLimit(t *testing.T) {
+	short := "scraper-1"
+	if got := BoundKey(short); got != short {
+		t.Errorf("BoundKey(%q) = %q", short, got)
+	}
+	long := strings.Repeat("k", 4*MaxSessionKeyLen)
+	if got := BoundKey(long); len(got) != MaxSessionKeyLen || !strings.HasPrefix(long, got) {
+		t.Errorf("BoundKey cut a %d byte key to %d bytes, want its first %d", len(long), len(got), MaxSessionKeyLen)
 	}
 }

@@ -725,3 +725,99 @@ func TestDisabledAuthStillProvisionsCredentialsForLater(t *testing.T) {
 		t.Error("clearing AUTH_DISABLED left the pool open")
 	}
 }
+
+// Login answers anyone while authentication is off, so what it hands out must
+// not be worth anything once it is on. Signed with the stored key, such a JWT
+// was an operator session for the rest of LOGIN_TTL that nobody authenticated
+// and nothing listed.
+func TestSessionsIssuedWhileDisabledDieWithTheFlag(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AdminPassword = "a-real-password"
+	cfg.AuthDisabled = true
+	a, _ := open(t, &cfg)
+
+	jwt, _, err := a.Login("nobody", "wrong", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("Login while disabled: %v", err)
+	}
+	ticket, _, err := a.Ticket("")
+	if err != nil {
+		t.Fatalf("Ticket while disabled: %v", err)
+	}
+
+	cfg.AuthDisabled = false
+	reopened, _ := open(t, &cfg)
+
+	if _, err := reopened.VerifyAPI(jwt); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("a JWT issued while auth was off = %v once it is on, want ErrUnauthorized", err)
+	}
+	if _, err := reopened.VerifyTicket(ticket); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("a ticket issued while auth was off = %v once it is on, want ErrUnauthorized", err)
+	}
+	// The stored key itself must be untouched, or turning auth on would sign
+	// every later session with a key that changes on restart.
+	fresh, _, err := reopened.Login(cfg.AdminUser, cfg.AdminPassword, "10.0.0.1")
+	if err != nil {
+		t.Fatalf("Login once enabled: %v", err)
+	}
+	again, _ := open(t, &cfg)
+	if _, err := again.VerifyAPI(fresh); err != nil {
+		t.Errorf("a JWT issued with auth on did not survive a restart: %v", err)
+	}
+}
+
+// A token outlives the flag, which is what makes it the one thing an open pool
+// must not issue.
+func TestTokensAreNotIssuedWhileDisabled(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AuthDisabled = true
+	a, _ := open(t, &cfg)
+
+	before := len(a.List())
+	if _, _, err := a.Mint("later", ScopeAdmin); !errors.Is(err, ErrAuthDisabled) {
+		t.Fatalf("Mint while disabled = %v, want ErrAuthDisabled", err)
+	}
+	if got := len(a.List()); got != before {
+		t.Errorf("a refused mint changed the token list from %d to %d", before, got)
+	}
+}
+
+// A weak credential the operator chose is reported and still accepted: refusing
+// to boot after an upgrade would be the worse failure.
+func TestWeakOperatorCredentialsAreReportedNotRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		password, token string
+		disabled        bool
+		want            []string
+	}{
+		"strong":         {"a-real-password", "tp_0123456789abcdefghij", false, nil},
+		"short password": {"admin", "", false, []string{"ADMIN_PASSWORD"}},
+		"short token":    {"a-real-password", "tp_secret", false, []string{"PROXY_TOKEN"}},
+		"both":           {"admin", "tp_x", false, []string{"ADMIN_PASSWORD", "PROXY_TOKEN"}},
+		"disabled":       {"admin", "tp_x", true, nil},
+	} {
+		cfg := testConfig(t)
+		cfg.AdminPassword, cfg.ProxyToken, cfg.AuthDisabled = tc.password, tc.token, tc.disabled
+
+		var logged strings.Builder
+		log := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		a, _, err := Open(&cfg, stats.NewEventLog(8), log)
+		if err != nil {
+			t.Fatalf("%s: Open refused: %v", name, err)
+		}
+		for _, variable := range []string{"ADMIN_PASSWORD", "PROXY_TOKEN"} {
+			want := false
+			for _, w := range tc.want {
+				want = want || w == variable
+			}
+			if got := strings.Contains(logged.String(), variable+" is"); got != want {
+				t.Errorf("%s: warning about %s = %v, want %v", name, variable, got, want)
+			}
+		}
+		if !tc.disabled && tc.token != "" {
+			if _, err := a.VerifyProxy(tc.token); err != nil {
+				t.Errorf("%s: the configured token was refused: %v", name, err)
+			}
+		}
+	}
+}

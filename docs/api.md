@@ -74,7 +74,8 @@ outstanding session immediately.
 
 Under `AUTH_DISABLED` this succeeds whatever is posted and is not rate limited. There is no
 secret to guess, and a pool advertising that it needs no credential must not answer `401`
-to a script that signs in before it works.
+to a script that signs in before it works. The session it returns stops verifying when the
+pool restarts, so it is worth nothing once authentication is turned on.
 
 ### `POST /api/auth/ticket`
 
@@ -112,6 +113,10 @@ working — only the prefix is checked on the way in — so only newly minted on
 `DELETE` answers `204`, and the token stops working immediately — before the change
 reaches disk, so a revoke cannot be undone by a restart. A token from `PROXY_TOKEN` is
 configuration and answers `409`: change it in the environment and restart.
+
+`POST` also answers `409` under `AUTH_DISABLED`. Nobody was verified, so the request could
+be anyone's, and a token is the one thing an open pool could hand out that would outlast
+the flag.
 
 ## Pool
 
@@ -344,6 +349,15 @@ input, `503` when nothing can serve the request.
 `WWW-Authenticate` header. `403` is a valid credential without the scope for that route,
 and deliberately carries no challenge — there is nothing to retry with, so a client that
 signs out on a `401` must not do so on a `403`.
+
+`403` is also what a browser gets for a request from another site, and what an open pool
+answers under a `Host` it does not recognise; see `ALLOWED_HOSTS` in
+[configuration](configuration.md#authentication). A client that sends neither `Origin` nor
+`Sec-Fetch-Site`, which is every script and `curl`, never meets the first.
+
+Request bodies and session keys are bounded. A body over the limit is refused as malformed,
+except on a failure report, which is still counted. A key is cut to the SOCKS5 username
+limit, the same as on the proxy ports.
 
 An unmatched `/api/` path is authenticated first and only then `404`s, so the surface
 does not report which endpoints exist. It never falls through to the dashboard. Under
