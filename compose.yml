@@ -84,8 +84,10 @@ services:
       - '${HTTP_PUBLISH:-127.0.0.1:9251}:9251'
 
       # Per-instance credential-free ports, if SESSION_PORT_BASE is set above. The
-      # range has to cover POOL_SIZE, and these take no password at all, so publish
-      # them no wider than loopback:
+      # range has to cover the largest size you will resize to and not just
+      # POOL_SIZE: an instance added later opens its port in the container, but the
+      # host only reaches what is published here. These take no password at all, so
+      # publish them no wider than loopback:
       # - '127.0.0.1:19600-19604:19600-19604'
 
       # Dashboard and REST API. Loopback, and this is the line that makes the

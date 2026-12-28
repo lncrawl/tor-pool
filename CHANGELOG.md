@@ -4,6 +4,13 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
+## [Unreleased]
+
+### Fixed
+
+- **Session ports follow a resized pool.** Only the instances present at boot had one, yet the API gave out a `session_port` for every instance, so a browser on a newer one failed to connect. Growing the pool now opens the ports, shrinking it closes them, and `session_port` is left out when nothing is listening. **In Docker, publish a range that covers the largest size you resize to**, since the host only reaches published ports.
+- **A resize is refused when its ports would collide with another listener**, as the same `POOL_SIZE` already was at boot. Such a pool grew by instances that could never start.
+
 ## [0.5.0] - 2026-12-27
 
 ### Security

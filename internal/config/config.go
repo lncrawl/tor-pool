@@ -279,12 +279,14 @@ func (c *Config) InstanceControlPort(i int) int {
 const instancePortBlock = 500
 
 // ValidatePoolSize reports whether size is a pool this configuration could
-// actually run: the two port blocks have to stay disjoint and fit under 65535.
+// actually run: every port an instance needs has to fit under 65535 and stay clear
+// of the listeners.
 //
 // Exported because the pool can be resized at runtime, and that path needs the
 // same answer boot validation gets. Without it, a resize request is free to ask
 // for a pool whose ports cannot exist — which spawns thousands of tor processes
-// that all fail to bind.
+// that all fail to bind. Session ports grow with the pool too, and one that reaches
+// the control block takes a port the next tor needs.
 func (c *Config) ValidatePoolSize(size int) error {
 	switch {
 	case size < 1:
@@ -292,12 +294,9 @@ func (c *Config) ValidatePoolSize(size int) error {
 	case size > instancePortBlock:
 		return fmt.Errorf("pool size must be at most %d, got %d", instancePortBlock, size)
 	}
-	if highest := c.InstanceControlPort(size - 1); highest > 65535 {
-		return fmt.Errorf(
-			"INSTANCE_PORT_BASE %d with pool size %d needs ports up to %d, past 65535",
-			c.InstancePortBase, size, highest)
-	}
-	return nil
+	resized := *c
+	resized.PoolSize = size
+	return resized.validatePorts()
 }
 
 // Load reads configuration from the process environment, applying Defaults for

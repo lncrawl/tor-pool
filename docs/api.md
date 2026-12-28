@@ -238,6 +238,10 @@ These are the only routes a client needs; it never learns instance ids.
 }
 ```
 
+`GET /api/sessions/{key}` adds `session_port` while the session's instance has a
+[port of its own](configuration.md#a-port-per-instance) open. A missing field means there is
+none to connect to.
+
 ### `POST /api/sessions/{key}/rotate`
 
 Moves the session to a different instance. Near-instant — it reassigns to an instance

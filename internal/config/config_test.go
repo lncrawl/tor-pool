@@ -335,3 +335,35 @@ func TestValidateBoundsChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestAResizeGetsTheSameAnswerAsBootAboutSessionPorts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base    int
+		tooMany int
+		names   string
+	}{
+		// Clear of a pool of 5, whose control ports end at 19504. A sixth instance
+		// needs 19505, which the first session port is holding.
+		"reaches the control block": {base: 19505, tooMany: 6, names: "SESSION_PORT_BASE"},
+		"reaches a listener":        {base: 9240, tooMany: 11, names: "SOCKS_PORT"},
+		"runs out of ports":         {base: 65530, tooMany: 7, names: "65535"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := Defaults()
+			c.SessionPortBase = tc.base
+			if err := c.Validate(); err != nil {
+				t.Fatalf("the pool should boot: %v", err)
+			}
+			if err := c.ValidatePoolSize(tc.tooMany - 1); err != nil {
+				t.Errorf("size %d = %v, want it accepted", tc.tooMany-1, err)
+			}
+			err := c.ValidatePoolSize(tc.tooMany)
+			if err == nil || !strings.Contains(err.Error(), tc.names) {
+				t.Errorf("size %d = %v, want an error naming %s", tc.tooMany, err, tc.names)
+			}
+			if c.PoolSize != Defaults().PoolSize {
+				t.Errorf("asking changed PoolSize to %d", c.PoolSize)
+			}
+		})
+	}
+}

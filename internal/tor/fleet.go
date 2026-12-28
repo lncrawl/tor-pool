@@ -47,10 +47,14 @@ type Fleet struct {
 	// ordered is instances sorted by index. It is replaced, never modified, so a
 	// reader keeps a consistent view without copying it.
 	ordered []*Instance
-	// retiring holds the indexes whose tor is still shutting down. Their ports are
-	// in use until it exits, so they cannot be handed out yet.
-	retiring map[int]bool
+	// reserved holds the indexes that are taken without an instance to show for it:
+	// one is still being added, or its tor is still shutting down and has the ports.
+	reserved map[int]bool
 	closed   bool
+
+	// onAdd and onRemove are never nil. See OnChange.
+	onAdd    func(ctx context.Context, index int)
+	onRemove func(index int)
 }
 
 // ErrFleetClosed means the fleet is shutting down and takes no new instances.
@@ -62,8 +66,21 @@ func NewFleet(opts FleetOptions, log *slog.Logger) *Fleet {
 		opts:      opts,
 		log:       log,
 		instances: make(map[int]*Instance, opts.Size),
-		retiring:  make(map[int]bool),
+		reserved:  make(map[int]bool),
+		onAdd:     func(context.Context, int) {},
+		onRemove:  func(int) {},
 	}
+}
+
+// OnChange registers whatever else has to exist for exactly as long as an instance
+// does. Call it before Start.
+//
+// Both run while the index is reserved: added before anyone can be routed to the
+// instance, removed before a successor can take the index. For one index they
+// therefore never overlap or arrive out of order, whoever is resizing. Stop calls
+// neither, because everything is going away with it.
+func (f *Fleet) OnChange(added func(ctx context.Context, index int), removed func(index int)) {
+	f.onAdd, f.onRemove = added, removed
 }
 
 // Start brings up the configured number of instances and returns once MinReady
@@ -115,12 +132,18 @@ const readyPoll = 200 * time.Millisecond
 // launched. It bootstraps in the background; ask Ready to find out when it can
 // carry traffic.
 func (f *Fleet) Add(ctx context.Context) (*Instance, error) {
+	index, err := f.reserveIndex()
+	if err != nil {
+		return nil, err
+	}
+	f.onAdd(ctx, index)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	delete(f.reserved, index)
 	if f.closed {
 		return nil, ErrFleetClosed
 	}
-	index := f.freeIndexLocked()
 	cfg := InstanceConfig{
 		Index:               index,
 		DataDirectory:       filepath.Join(f.opts.DataDir, strconv.Itoa(index)),
@@ -158,6 +181,18 @@ func (f *Fleet) Add(ctx context.Context) (*Instance, error) {
 	return inst, nil
 }
 
+// reserveIndex takes the lowest free index for an instance about to be added.
+func (f *Fleet) reserveIndex() (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, ErrFleetClosed
+	}
+	index := f.freeIndexLocked()
+	f.reserved[index] = true
+	return index, nil
+}
+
 // freeIndexLocked returns the lowest index no instance currently holds. Callers
 // must hold the lock.
 //
@@ -168,7 +203,7 @@ func (f *Fleet) Add(ctx context.Context) (*Instance, error) {
 // been within its configured bounds.
 func (f *Fleet) freeIndexLocked() int {
 	for index := 0; ; index++ {
-		if _, taken := f.instances[index]; !taken && !f.retiring[index] {
+		if _, taken := f.instances[index]; !taken && !f.reserved[index] {
 			return index
 		}
 	}
@@ -186,7 +221,7 @@ func (f *Fleet) Remove(index int) error {
 	inst, ok := f.instances[index]
 	if ok {
 		delete(f.instances, index)
-		f.retiring[index] = true
+		f.reserved[index] = true
 		f.reorderLocked()
 	}
 	f.mu.Unlock()
@@ -194,10 +229,11 @@ func (f *Fleet) Remove(index int) error {
 	if !ok {
 		return fmt.Errorf("no instance %d", index)
 	}
+	f.onRemove(index)
 	err := inst.Close()
 
 	f.mu.Lock()
-	delete(f.retiring, index)
+	delete(f.reserved, index)
 	f.mu.Unlock()
 	return err
 }

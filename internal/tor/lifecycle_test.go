@@ -145,7 +145,7 @@ func TestRetiredPortsAreNotReusedWhileTorShutsDown(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := NewFleet(FleetOptions{}, log)
 	f.instances[0] = NewInstance("tor", InstanceConfig{Index: 0}, log)
-	f.retiring[1] = true
+	f.reserved[1] = true
 	if got := f.freeIndexLocked(); got != 2 {
 		t.Errorf("free index = %d, want 2 while 1 is still shutting down", got)
 	}

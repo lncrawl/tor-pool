@@ -148,8 +148,24 @@ else on `my-session`. Connections still route through the pool, so they are scor
 attributed like any other; they are accounted under `instance-3` rather than under the
 session, since the session is the one thing this port is not choosing by.
 
-The ports have to be published as well when the caller is outside the container; a range
-covers a pool that is resized.
+The listeners follow the pool: resizing it at runtime opens a port for each instance added
+and closes it for each one retired. `session_port` is left out of the answer when nothing is
+listening for that instance, so read a missing field as "not available" and never work the
+number out yourself. A size whose session ports would run into another port is refused, the
+same as it would be at boot.
+
+**In Docker, an open port is not necessarily a reachable one.** Compose publishes ports when
+it creates the container, and the pool cannot see what was published. After growing past the
+published range, a caller on the host is given a `session_port` that is open inside the
+container and refuses the connection from outside. Publish a range that covers the largest
+size you will resize to, not just `POOL_SIZE`:
+
+```yaml
+ports:
+  - '127.0.0.1:19600-19619:19600-19619' # SESSION_PORT_BASE=19600, up to 20 instances
+```
+
+Callers on the same Docker network reach every open port without publishing any.
 
 Requires `AUTH_DISABLED`, and refuses to start otherwise — a credential-free port
 alongside listeners that demand a password would undo them silently.

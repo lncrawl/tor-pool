@@ -122,12 +122,13 @@ isn't.
     key. Bound the table (`MAX_SESSIONS`), and never interpolate a key into a log message, a
     torrc or a shell command without escaping it.
 12. **Instance port blocks must not collide with the listeners.** `internal/config` validates
-    this at boot; add any new listener to that check. An instance index maps to a fixed pair of
-    ports in two blocks a fixed distance apart, so indexes are *reused* rather than counted
-    upwards — a counter eventually hands out a SOCKS port that is another instance's control
-    port.
+    this at boot and on every resize; add any new listener to that check. An instance index
+    maps to a fixed pair of ports in two blocks a fixed distance apart, so indexes are
+    *reused* rather than counted upwards — a counter eventually hands out a SOCKS port that is
+    another instance's control port.
 13. **Pool size is dynamic.** Instances are created and retired at runtime, so never cache a
-    slice of instances or index into one across an await point. Ask the pool.
+    slice of instances or index into one across an await point. Ask the pool. Anything that
+    must exist per instance, like a session port, follows `Fleet.OnChange` and not `POOL_SIZE`.
 14. **Nothing on a request path may block on a control port.** A command can take as long as
     the `NEWNYM` cooldown, so the exit poll lives on its own goroutine, pollers give up rather
     than queue, and an instance rotation returns once the instance is out of service and

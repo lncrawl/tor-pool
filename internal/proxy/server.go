@@ -85,8 +85,10 @@ type Server struct {
 	verify credentialCheck
 	log    *slog.Logger
 
-	mu        sync.Mutex
-	listeners []net.Listener
+	mu sync.Mutex
+	// listeners holds every open listener by name, so that one instance's session
+	// port can be closed, and asked about, on its own.
+	listeners map[string]net.Listener
 
 	dead deadTargets
 }
@@ -134,7 +136,10 @@ func (d *deadTargets) scored(instance int, target string, now time.Time, window 
 
 // NewServer builds the proxy listeners. Nothing binds until Start.
 func NewServer(cfg *config.Config, router Router, verify credentialCheck, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, router: router, verify: verify, log: log}
+	return &Server{
+		cfg: cfg, router: router, verify: verify, log: log,
+		listeners: make(map[string]net.Listener),
+	}
 }
 
 // credentials is the check the handshake must apply, or nil when AUTH_DISABLED
@@ -171,7 +176,8 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// startSessionPorts binds one credential-free listener per instance.
+// startSessionPorts binds one credential-free listener for each instance the pool
+// starts with. OpenSessionPort and CloseSessionPort follow it from there.
 //
 // Refused unless authentication is off, because these listeners cannot ask for a
 // password — see Config.SessionPortBase. Failing at boot is the point: a pool
@@ -185,18 +191,72 @@ func (s *Server) startSessionPorts(ctx context.Context) error {
 		return errors.New(
 			"SESSION_PORT_BASE needs AUTH_DISABLED: these listeners take no credentials")
 	}
-	for i := range s.cfg.PoolSize {
-		instance := i
-		addr := net.JoinHostPort(s.cfg.BindHost, fmt.Sprint(s.cfg.SessionPort(instance)))
-		name := fmt.Sprintf("socks5/instance-%d", instance)
-		handle := func(ctx context.Context, conn net.Conn) {
-			s.handlePinnedSocks(ctx, conn, instance)
-		}
-		if err := s.serve(ctx, name, addr, handle); err != nil {
+	for instance := range s.cfg.PoolSize {
+		if err := s.serveSessionPort(ctx, instance); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Server) serveSessionPort(ctx context.Context, instance int) error {
+	addr := net.JoinHostPort(s.cfg.BindHost, fmt.Sprint(s.cfg.SessionPort(instance)))
+	return s.serve(ctx, sessionPortName(instance), addr, func(ctx context.Context, conn net.Conn) {
+		s.handlePinnedSocks(ctx, conn, instance)
+	})
+}
+
+func sessionPortName(instance int) string { return fmt.Sprintf("socks5/instance-%d", instance) }
+
+// OpenSessionPort gives an instance joining the pool its session port, if the
+// feature is on and startSessionPorts has not already.
+//
+// Unlike at boot, a port that cannot be bound is not fatal. The instance still
+// serves everyone on the main ports, and SessionPort reports that this one is not
+// there.
+func (s *Server) OpenSessionPort(ctx context.Context, instance int) {
+	if s.cfg.SessionPortBase == 0 {
+		return
+	}
+	if _, open := s.SessionPort(instance); open {
+		return
+	}
+	if err := s.serveSessionPort(ctx, instance); err != nil {
+		s.log.Warn("session port unavailable", "instance", instance, "error", err)
+	}
+}
+
+// CloseSessionPort closes the session port of an instance leaving the pool.
+// Connections already accepted are left to finish on their own.
+func (s *Server) CloseSessionPort(instance int) {
+	name := sessionPortName(instance)
+	s.mu.Lock()
+	ln, open := s.listeners[name]
+	delete(s.listeners, name)
+	s.mu.Unlock()
+	if !open {
+		return
+	}
+	if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		s.log.Warn("closing session port failed", "instance", instance, "error", err)
+		return
+	}
+	s.log.Info("session port closed", "instance", instance)
+}
+
+// SessionPort reports the port that reaches an instance without credentials, and
+// whether anything is listening on it.
+//
+// Answered from the open listeners and not computed from the index, because a
+// caller handed a port that nothing listens on sees a broken proxy, while one told
+// there is no port knows to do without.
+func (s *Server) SessionPort(instance int) (port int, open bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, open := s.listeners[sessionPortName(instance)]; !open {
+		return 0, false
+	}
+	return s.cfg.SessionPort(instance), true
 }
 
 // serve binds one listener and accepts in the background.
@@ -207,17 +267,18 @@ func (s *Server) serve(ctx context.Context, name, addr string, handle func(conte
 	}
 
 	s.mu.Lock()
-	s.listeners = append(s.listeners, ln)
+	s.listeners[name] = ln
 	s.mu.Unlock()
 
 	s.log.Info("proxy listening", "protocol", name, "addr", addr)
 
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
+		// A session port can close long before ctx ends, and a pool resized often
+		// must not collect one waiter for each.
+		defer stop()
+		s.accept(ctx, name, ln, handle)
 	}()
-
-	go s.accept(ctx, name, ln, handle)
 	return nil
 }
 
@@ -254,7 +315,8 @@ func (s *Server) accept(ctx context.Context, name string, ln net.Listener, handl
 func (s *Server) Close() error {
 	s.mu.Lock()
 	listeners := s.listeners
-	s.listeners = nil
+	// Empty and not nil: a resize still running at shutdown may add to it.
+	s.listeners = make(map[string]net.Listener)
 	s.mu.Unlock()
 
 	var errs []error

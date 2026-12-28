@@ -88,11 +88,13 @@ func newTestServerWith(t *testing.T, adjust func(*config.Config)) *testServer {
 	}
 
 	return &testServer{
-		Server: New(pool.New(&cfg, fleet, log), credentials, &cfg, "test", log),
+		Server: New(pool.New(&cfg, fleet, log), credentials, &cfg, noSessionPorts, "test", log),
 		jwt:    jwt,
 		token:  token,
 	}
 }
+
+func noSessionPorts(int) (port int, open bool) { return 0, false }
 
 // do issues a request as the operator, which is what most tests want.
 func do(t *testing.T, s *testServer, method, path string, body string) *httptest.ResponseRecorder {

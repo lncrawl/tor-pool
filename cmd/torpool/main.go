@@ -114,6 +114,9 @@ func run() error {
 	go p.Run(ctx)
 
 	proxies := proxy.NewServer(&cfg, p, credentials.CheckProxy, log)
+	// The pool is resized while it runs, so session ports follow the fleet rather
+	// than POOL_SIZE.
+	fleet.OnChange(proxies.OpenSessionPort, proxies.CloseSessionPort)
 	if err := proxies.Start(ctx); err != nil {
 		return fmt.Errorf("start proxy listeners: %w", err)
 	}
@@ -125,7 +128,7 @@ func run() error {
 
 	api := &http.Server{
 		Addr:              net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.APIPort)),
-		Handler:           server.New(p, credentials, &cfg, version, log).Handler(),
+		Handler:           server.New(p, credentials, &cfg, proxies.SessionPort, version, log).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Shutdown waits for requests to end and an open dashboard's stream never
 		// does, so each one spent the whole grace period while the tors, which stop

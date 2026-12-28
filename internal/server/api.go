@@ -53,11 +53,19 @@ type Server struct {
 	cfg     *config.Config
 	log     *slog.Logger
 	version string
+	// sessionPort is proxy.Server.SessionPort: the port that reaches an instance
+	// without credentials, and whether it is open.
+	sessionPort func(instance int) (port int, open bool)
 }
 
 // New builds the HTTP surface over a pool.
-func New(p *pool.Pool, credentials *auth.Auth, cfg *config.Config, version string, log *slog.Logger) *Server {
-	return &Server{pool: p, auth: credentials, cfg: cfg, log: log, version: version}
+func New(
+	p *pool.Pool, credentials *auth.Auth, cfg *config.Config,
+	sessionPort func(instance int) (port int, open bool), version string, log *slog.Logger,
+) *Server {
+	return &Server{
+		pool: p, auth: credentials, cfg: cfg, sessionPort: sessionPort, version: version, log: log,
+	}
 }
 
 // route is one endpoint and the scope a caller needs for it.
@@ -422,8 +430,9 @@ func (s *Server) handleSessions(w http.ResponseWriter, _ *http.Request) {
 // Carried here rather than left for the caller to compute, because the sum needs
 // SESSION_PORT_BASE — a server-side setting a client would otherwise have to be
 // told out of band, and would then be wrong about the moment it changed.
-// Omitted entirely when the feature is off, so absent means "not available"
-// rather than "port zero".
+// Omitted entirely when nothing is listening for that instance, whether the feature
+// is off, the port could not be bound or the instance is being retired, so absent
+// means "not available" rather than "port zero".
 type sessionView struct {
 	pool.Session
 	SessionPort int `json:"session_port,omitempty"`
@@ -441,8 +450,8 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := sessionView{Session: sess}
-	if s.cfg.SessionPortBase != 0 {
-		view.SessionPort = s.cfg.SessionPort(sess.Instance)
+	if port, open := s.sessionPort(sess.Instance); open {
+		view.SessionPort = port
 	}
 	writeJSON(w, view)
 }
