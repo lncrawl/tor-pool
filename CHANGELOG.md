@@ -14,6 +14,7 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 - **An exit that one site refuses stays in service for the others.** Send `host` with a `blocked` or `captcha` report, and with the rotation as `?host=`. The pool then keeps that site off the exit for `BURN_TTL`, 1 hour by default, where one strict site used to quarantine every instance. If a site has refused every exit, the pool gives one instance a new one. **A client that sends `host` has to rotate too**, since its reports alone no longer take the instance out of service. `scraper` does both from the release after 1.22.2. Set `BURN_TTL=0` to turn it off.
 - **`burnt_sites` in each instance's API answer**, with a tag in the dashboard and `torpool_instance_burnt_sites`.
 - **The audit log survives a restart.** It is kept in `events.jsonl` in `DATA_DIR`, bounded to the newest 2000 events, and "pool started" marks each start. **It names session keys and the sites that clients report**, so mind who gets a copy of the volume.
+- **The dashboard links to the API docs.**
 
 ### Changed
 

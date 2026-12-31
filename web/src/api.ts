@@ -226,6 +226,9 @@ const postJSON = <T,>(path: string, body: unknown) =>
     body: JSON.stringify(body),
   });
 
+/** apiDocsUrl is the published reference for everything below. */
+export const apiDocsUrl = 'https://lncrawl.github.io/tor-pool/api/';
+
 export const api = {
   /**
    * login exchanges the operator's credentials for a JWT.

@@ -14,6 +14,7 @@ import {
   theme,
 } from 'antd';
 
+import { apiDocsUrl } from './api';
 import { AuthProvider, useAuth } from './auth';
 import { LiveProvider, useLive } from './live';
 import { surfaces } from './theme';
@@ -108,6 +109,14 @@ function Shell({
                 {pool.version}
               </Typography.Text>
             )}
+            <Typography.Link
+              href={apiDocsUrl}
+              target="_blank"
+              rel="noreferrer"
+              style={{ whiteSpace: 'nowrap' }}
+            >
+              API docs
+            </Typography.Link>
             <Switch
               checked={dark}
               onChange={onToggleTheme}
