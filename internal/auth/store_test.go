@@ -173,27 +173,3 @@ func TestStoreLeavesTheFileAloneWhenMutationFails(t *testing.T) {
 		}
 	})
 }
-
-// atomicWrite must replace the file rather than truncate it in place, so a reader
-// never sees a partial document.
-func TestAtomicWriteLeavesNoTemporaryFiles(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, storeFile)
-	for range 3 {
-		if err := atomicWrite(path, []byte(`{"version":1}`)); err != nil {
-			t.Fatalf("atomicWrite: %v", err)
-		}
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != storeFile {
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Errorf("directory holds %v, want just %s", names, storeFile)
-	}
-}

@@ -38,7 +38,8 @@ type Event struct {
 	Detail   string    `json:"detail,omitempty"`
 }
 
-// EventLog is a bounded, in-memory ring of events with fan-out to subscribers.
+// EventLog is a bounded ring of events with fan-out to subscribers. It is in memory
+// only until Persist gives it a file to keep them in.
 type EventLog struct {
 	mu     sync.RWMutex
 	events []Event
@@ -48,6 +49,9 @@ type EventLog struct {
 
 	subscribers map[int]chan Event
 	nextSubID   int
+
+	// journal is where events are saved, or nil. Set before the log is shared.
+	journal *journal
 }
 
 // NewEventLog builds a log retaining the most recent size events.
@@ -69,10 +73,12 @@ func (l *EventLog) Add(e Event) {
 		e.At = time.Now()
 	}
 
-	l.events[l.next] = e
-	l.next = (l.next + 1) % len(l.events)
-	if l.next == 0 {
-		l.full = true
+	l.putLocked(e)
+	if l.journal != nil {
+		select {
+		case l.journal.wake <- struct{}{}:
+		default:
+		}
 	}
 
 	// Sent under the lock because releasing a subscription closes its channel:
@@ -87,6 +93,14 @@ func (l *EventLog) Add(e Event) {
 			// blocking the pool. A stalled dashboard must never apply
 			// backpressure to traffic.
 		}
+	}
+}
+
+func (l *EventLog) putLocked(e Event) {
+	l.events[l.next] = e
+	l.next = (l.next + 1) % len(l.events)
+	if l.next == 0 {
+		l.full = true
 	}
 }
 

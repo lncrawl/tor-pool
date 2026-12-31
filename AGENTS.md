@@ -35,12 +35,13 @@ exercises whatever you touched. See [docs/development.md](docs/development.md).
 
 ```
 cmd/torpool/       entrypoint: env → wire → run → graceful shutdown
+internal/atomicfile/  replacing a file on the volume whole, for the two below that keep one
 internal/auth/     credential store (one JSON file), hand-written HS256, tokens, scopes
 internal/config/   env parsing, defaults, validation. The one source of truth for defaults.
 internal/tor/      torrc rendering, the control-port and SOCKS clients, tor process supervision
 internal/pool/     instance state machine, session table, assignment, remediation ladder
 internal/proxy/    SOCKS5 and HTTP proxy listeners, byte relay with accounting
-internal/stats/    rolling time-series rings, Prometheus exposition
+internal/stats/    rolling time-series rings, the audit log and its file
 internal/tortest/  a fake tor binary, for tests that need a real process to misbehave
 internal/server/   REST API, SSE stream, embedded dashboard assets
 web/               dashboard (Vite + React + AntD + Recharts)
@@ -249,6 +250,13 @@ isn't.
     exit, `freshExit` is the only thing that helps a site with none left. It is limited in rate and
     yields to any rotation under way, because other sites pay for each exit it spends. Hosts are
     untrusted input like session keys: bounded in length and number, and they expire.
+30. **The audit log is written behind the request path, and losing its file is never fatal.**
+    `EventLog.Add` runs on request paths, so it only wakes the writer; `Add` must never take the
+    journal's mutex, which is held across the disk. The ring is the queue, which is why a stalled
+    disk costs no memory. After a failed append the file may end in half a line, so the next write
+    replaces it whole. Sequence numbers continue from the file, since an open dashboard tells
+    events apart by them and outlives a restart. Do not make an unreadable file fatal the way
+    `auth.json` is: starting over there locks people out, and here it only loses history.
 
 ## Skills
 

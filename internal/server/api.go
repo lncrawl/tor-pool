@@ -619,11 +619,12 @@ func (s *Server) handleSessionDrop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	const maxEventsLimit = 200
-	limit := maxEventsLimit
+	// The log retains this many, and there is no other way to read the older ones.
+	const defaultLimit, maxLimit = 200, 2000
+	limit := defaultLimit
 	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxEventsLimit {
-			limit = n
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = min(n, maxLimit)
 		}
 	}
 	events := s.pool.Events().Recent(limit)

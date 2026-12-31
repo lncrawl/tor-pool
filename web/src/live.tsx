@@ -92,7 +92,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       .catch(() => undefined);
 
     api
-      .events(200)
+      .events(eventBufferSize)
       .then((initial) => {
         if (!closed) setEvents(initial);
       })

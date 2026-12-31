@@ -50,7 +50,7 @@ const (
 	// sweepInterval is how often idle sessions are collected.
 	sweepInterval = 30 * time.Second
 
-	// eventLogSize is how many audit entries are retained in memory.
+	// eventLogSize is how many audit entries are retained, in memory and on disk.
 	eventLogSize = 2000
 
 	// superviseInterval is how often dead tor processes are looked for.

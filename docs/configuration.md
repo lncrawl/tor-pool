@@ -321,7 +321,8 @@ would otherwise look like a network fault.
 ## Observability
 
 `HISTORY_RESOLUTION` and `HISTORY_WINDOW` size the in-memory time series behind the
-dashboard charts. Everything is in memory and resets when the container restarts.
+dashboard charts. They are in memory and reset when the container restarts. The audit log is
+kept in `DATA_DIR` and does not.
 
 `LOG_LEVEL` at `debug` includes Tor's own notice-level lines, which is what you want
 when an instance will not bootstrap.

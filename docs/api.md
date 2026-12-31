@@ -356,7 +356,10 @@ be attributed to the destination instead of to the leak.
 ### `GET /api/events?limit=200`
 
 Newest first. Types: `assignment`, `rotate`, `quarantine`, `remediation`, `restart`,
-`resize`, `instance`.
+`resize`, `instance`, `auth`. `limit` can go up to 2000, which is all the pool keeps.
+
+The log [survives a restart](architecture.md#what-survives-a-restart). `seq` goes on from where
+it was, and a `restart` event that says "pool started" marks each start of the container.
 
 ### `GET /api/stats/history`
 

@@ -19,6 +19,7 @@ torpool (PID 1)
 | `internal/pool` | Session pinning, instance selection, health, remediation |
 | `internal/proxy` | The two client-facing listeners and the byte relay |
 | `internal/stats` | Rolling time series and the audit log |
+| `internal/atomicfile` | Replacing a file on the volume so that a crash leaves the old one or the new one |
 | `internal/server` | REST, SSE, metrics, embedded dashboard |
 
 The layering is one-way: `proxy` and `server` depend on `pool`, `pool` depends on `tor`,
@@ -274,13 +275,20 @@ records no failures.
 Only one of these works on an instance at a time. An operator's restart or release takes over
 from a repair that is waiting out its backoff, rather than queueing behind it.
 
-## State that is not persisted
+## What survives a restart
 
-Time series and the audit log live in memory and reset on restart. Session pinnings do
-too — after a restart, callers are simply reassigned. Tor's `DataDirectory` is the only
-thing on the volume, and only so restarts re-bootstrap from a cached consensus.
+The volume holds Tor's `DataDirectory` of each instance, so that a restart begins with a cached
+consensus, the credential store `auth.json`, and the audit log `events.jsonl`.
 
-Adding persistence later is contained behind `internal/stats`.
+The audit log is one JSON object to a line. Events are written in the background, because they
+are recorded on request paths and a slow disk must not hold one up. The file is rewritten when
+it has grown to twice what the log keeps, which bounds it. It is not synced to disk after each
+event: a crash of the pool loses nothing that was written, but a power cut can lose the last
+few. If the file cannot be read or written, the pool says so in its log and goes on with the
+audit log in memory.
+
+Time series live in memory and reset on restart. Session pinnings and burnt exits do too:
+after a restart, callers are simply reassigned.
 
 ## Invariants
 

@@ -41,7 +41,9 @@ some site refuses most Tor exits, and rotating by hand will not change its mind.
 instance it is pinned to, cross-reference in Instances.
 
 **Events** is the audit log: every rotation, quarantine, restart and resize, with the
-trigger.
+trigger. It is kept in `events.jsonl` in `DATA_DIR` and survives a restart, which it marks with
+"pool started". It names session keys, and the sites that clients report, so treat a copy of
+the volume accordingly. To clear it, stop the container and delete the file.
 
 ## Everything is quarantined
 

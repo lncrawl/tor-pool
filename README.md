@@ -251,7 +251,7 @@ source of truth for defaults.
 | `POST /api/sessions/{key}/failure` | Report a block you observed, as `captcha`, `blocked`, `rate_limited`, `transport` or `other` |
 | `POST /api/auth/login` | Sign in, returns a session credential |
 | `GET` \| `POST /api/tokens` \| `DELETE /api/tokens/{id}` | Issue and revoke proxy tokens |
-| `GET /api/events` | Audit log |
+| `GET /api/events` | Audit log, kept across restarts |
 | `GET /api/stream` | Live updates over SSE |
 | `GET /metrics` | Prometheus |
 | `GET /health` | 503 when nothing can serve |

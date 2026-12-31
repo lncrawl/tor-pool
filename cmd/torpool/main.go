@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	"github.com/lncrawl/tor-pool/internal/pool"
 	"github.com/lncrawl/tor-pool/internal/proxy"
 	"github.com/lncrawl/tor-pool/internal/server"
+	"github.com/lncrawl/tor-pool/internal/stats"
 	"github.com/lncrawl/tor-pool/internal/tor"
 )
 
@@ -89,6 +91,18 @@ func run() error {
 	}()
 
 	p := pool.New(&cfg, fleet, log)
+
+	// Before anything can record an event, and ahead of the fleet's shutdown for the
+	// same reason as the credential store below.
+	loadAuditLog(&cfg, p.Events(), log)
+	defer func() {
+		if err := p.Events().Flush(); err != nil {
+			log.Error("save audit log", "error", err)
+		}
+	}()
+	go p.Events().Run(ctx, log)
+	// The log runs on across restarts, so it has to say where they were.
+	p.Events().Add(stats.Event{Type: stats.EventRestart, Message: "pool started", Detail: version})
 
 	// Credentials are resolved before anything expensive starts: a data
 	// directory that cannot be written must fail now rather than after a
@@ -169,6 +183,26 @@ func run() error {
 	<-ctx.Done()
 	log.Info("shutdown signal received")
 	return nil
+}
+
+// auditLogFile is the audit log's name inside DATA_DIR, beside auth.json.
+const auditLogFile = "events.jsonl"
+
+// loadAuditLog brings back the audit log of earlier runs.
+//
+// A failure is not fatal, unlike with the credential store: the pool serves just as
+// well without its history, and starting over locks nobody out.
+func loadAuditLog(cfg *config.Config, events *stats.EventLog, log *slog.Logger) {
+	path := filepath.Join(cfg.DataDir, auditLogFile)
+	restored, damaged, err := events.Persist(path)
+	if err != nil {
+		log.Error("the audit log cannot be read, so this run keeps it in memory only", "error", err)
+		return
+	}
+	log.Info("audit log restored", "events", restored)
+	if damaged > 0 {
+		log.Warn("some lines of the audit log were unreadable and are dropped", "lines", damaged)
+	}
 }
 
 // reportBootstrap prints credentials generated during this boot, exactly once.

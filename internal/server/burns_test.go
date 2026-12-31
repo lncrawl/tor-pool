@@ -87,3 +87,19 @@ func TestAHostThatCannotBeReadCostsNoReport(t *testing.T) {
 		}
 	}
 }
+
+func TestTheWholeAuditLogCanBeRead(t *testing.T) {
+	s := newTestServer(t)
+	for range 500 {
+		s.pool.Events().Instance("test", 1, "something happened", "")
+	}
+	for query, want := range map[string]int{"": 200, "?limit=450": 450, "?limit=99999": 500, "?limit=-1": 200} {
+		var events []map[string]any
+		if err := json.Unmarshal(do(t, s, http.MethodGet, "/api/events"+query, "").Body.Bytes(), &events); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != want {
+			t.Errorf("%q returned %d events, want %d", query, len(events), want)
+		}
+	}
+}
