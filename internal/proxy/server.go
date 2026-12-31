@@ -15,6 +15,7 @@ import (
 
 	"github.com/lncrawl/tor-pool/internal/config"
 	"github.com/lncrawl/tor-pool/internal/pool"
+	"github.com/lncrawl/tor-pool/internal/tor"
 )
 
 // Outcome re-exports the pool's connection outcome so callers of this package
@@ -478,7 +479,7 @@ func (s *Server) reportDialFailure(instance int, key string, t target, err error
 	s.log.Info("upstream dial failed",
 		"session", key, "instance", instance, "target", t.String(), "error", err)
 
-	var upstreamErr *UpstreamError
+	var upstreamErr *tor.UpstreamError
 	refused := errors.As(err, &upstreamErr)
 
 	switch {
@@ -494,7 +495,7 @@ func (s *Server) reportDialFailure(instance int, key string, t target, err error
 	default:
 		reason := "dial_error"
 		if refused {
-			reason = "socks_" + strings.ReplaceAll(socksReplyText(upstreamErr.Code), " ", "_")
+			reason = "socks_" + strings.ReplaceAll(upstreamErr.Reply(), " ", "_")
 		}
 		s.router.RecordTransportFailure(instance, reason)
 	}
@@ -527,7 +528,7 @@ func unroutableTarget(t target) bool {
 // should see, so a client can distinguish "that host is unreachable" from "this
 // proxy is broken".
 func dialFailureReply(err error) byte {
-	var upstreamErr *UpstreamError
+	var upstreamErr *tor.UpstreamError
 	if errors.As(err, &upstreamErr) {
 		return upstreamErr.Code
 	}

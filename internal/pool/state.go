@@ -35,6 +35,9 @@ type instanceState struct {
 	// measured against.
 	exitSince time.Time
 
+	// probe is what probing has found out about the current exit identity. Never nil.
+	probe *probeState
+
 	// job is the lifecycle operation that owns the tor process, if there is one.
 	job *job
 }
@@ -44,10 +47,18 @@ type instanceState struct {
 func (p *Pool) stateLocked(instance int) *instanceState {
 	st, ok := p.states[instance]
 	if !ok {
-		st = &instanceState{health: newHealth()}
+		st = &instanceState{health: newHealth(), probe: &probeState{}}
 		p.states[instance] = st
 	}
 	return st
+}
+
+// newIdentity notes that the instance goes out through a different exit from now
+// on, so nothing learned about the last one applies. Callers must hold p.mu.
+func (st *instanceState) newIdentity(now time.Time) {
+	st.exitSince = now
+	st.lastExitSample = time.Time{}
+	st.probe = &probeState{}
 }
 
 // healthFor returns an instance's health record, creating it on first sight.

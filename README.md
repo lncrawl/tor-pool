@@ -184,6 +184,7 @@ quarantined, its sessions move, and it is repaired:
 stateDiagram-v2
   [*] --> healthy
   healthy --> degraded: failures accruing
+  degraded --> healthy: a probe gets through
   degraded --> quarantined: threshold hit
   quarantined --> remediating
   remediating --> probation: new circuit, then wipe-restart,<br/>then restart with backoff
@@ -194,6 +195,10 @@ stateDiagram-v2
 The repair gets stronger only if the instance keeps failing: one that misbehaved last week
 starts again with a new circuit. Tor processes that crash, or that stall while connecting,
 are restarted separately.
+
+**Idle instances are checked.** The pool opens a test connection through an instance nobody
+has used for a while, so a dead exit is replaced before a caller meets it. The same test runs
+before failed connections quarantine an instance, because the site may be what is down.
 
 **Old exits are retired too.** An instance that has held one exit for `EXIT_TTL` gets a new
 circuit, but only once no session is using it.
@@ -214,6 +219,7 @@ Everything is an environment variable. The common ones:
 | `SESSION_TTL` | 10m | Forget a session after this long idle |
 | `EXIT_TTL` | 3h | Replace an unused instance's exit after this long; `0` turns it off |
 | `PIN_EXIT_RELAY` | `false` | Lock each instance to one exit relay |
+| `PROBE_INTERVAL` | 5m | Test an instance that has been idle this long; `0` turns it off |
 | `QUARANTINE_FAILURES` | 5 | Unexplained failures within `FAILURE_WINDOW` before quarantine |
 | `TOR_EXIT_NODES` | — | Restrict exits, for example `{us},{ca}` |
 

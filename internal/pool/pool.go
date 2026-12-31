@@ -138,6 +138,7 @@ func (p *Pool) policy() healthPolicy {
 		EscalationWindow: p.cfg.EscalationWindow,
 		Backoff:          p.cfg.RemediationBackoff,
 		MaxBackoff:       p.cfg.MaxRemediationBackoff,
+		ProbeFirst:       p.cfg.ProbeInterval > 0,
 	}
 }
 
@@ -166,8 +167,8 @@ func (p *Pool) QuarantineScore() int { return p.policy().quarantineScore() }
 func (p *Pool) Fleet() *tor.Fleet { return p.fleet }
 
 // Run maintains the pool until ctx is cancelled: the idle-session sweep, process
-// supervision, the exit-relay poll, and the scheduled rotation of exits that have
-// outlived EXIT_TTL.
+// supervision, the exit-relay poll, the probing of idle instances, and the
+// scheduled rotation of exits that have outlived EXIT_TTL.
 //
 // The exit poll runs in its own goroutine. It talks to every instance's control
 // port, and a control port can be busy for as long as tor's NEWNYM cooldown — so
@@ -181,6 +182,9 @@ func (p *Pool) Run(ctx context.Context) {
 	go p.runExitPoll(ctx)
 	if p.cfg.ExitTTL > 0 {
 		go p.runRotationSchedule(ctx)
+	}
+	if p.cfg.ProbeInterval > 0 {
+		go p.runProbes(ctx)
 	}
 
 	sweep := time.NewTicker(sweepInterval)
@@ -487,7 +491,7 @@ func (p *Pool) endRotation(instance int) {
 	// Every rotation ends here, so this is the one place the scheduled-rotation
 	// clock has to restart — an attempt that failed against a wedged control port
 	// included, or the schedule would retry it on every tick.
-	st.exitSince = now
+	st.newIdentity(now)
 }
 
 // rotationWindow reports whether an instance is rotating or still inside the
@@ -499,8 +503,9 @@ func (p *Pool) rotationWindow(instance int, now time.Time) bool {
 	return st.rotating > 0 || now.Before(st.quietUntil)
 }
 
-// preferSettled drops the instances that are mid-rotation, unless that would
-// leave nothing to choose from.
+// preferSettled drops the instances that are mid-rotation or waiting for a probe
+// to decide whether they are quarantined, unless that would leave nothing to
+// choose from.
 //
 // A rotating instance has just closed its circuits and has none to offer for a
 // second or two, so a caller pinned to it there and then would wait on — or fail
@@ -510,7 +515,7 @@ func (p *Pool) preferSettled(candidates []*tor.Instance) []*tor.Instance {
 	settled := make([]*tor.Instance, 0, len(candidates))
 	p.mu.Lock()
 	for _, inst := range candidates {
-		if p.stateLocked(inst.Index()).rotating == 0 {
+		if st := p.stateLocked(inst.Index()); st.rotating == 0 && st.probe.suspicion == "" {
 			settled = append(settled, inst)
 		}
 	}

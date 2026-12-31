@@ -25,6 +25,9 @@ import (
 // those requests fail because of the rotation, not because of the instance —
 // blaming it turned every few rotations into a quarantine, whose remediation
 // rotated it again.
+//
+// Failures to connect do not decide on their own while probing is on. The
+// destination may be what is broken, so a probe settles it: see suspect.
 func (p *Pool) RecordFailure(instance int, source FailureSource, kind FailureKind, reason string) {
 	now := time.Now()
 	if p.rotationWindow(instance, now) {
@@ -33,15 +36,23 @@ func (p *Pool) RecordFailure(instance int, source FailureSource, kind FailureKin
 		return
 	}
 
-	h := p.healthFor(instance)
-	if !h.recordFailure(source, kind, now, p.policy()) {
+	policy := p.policy()
+	if !p.healthFor(instance).recordFailure(source, kind, now, policy) {
 		return
 	}
+	detail := failureDetail(source, kind, reason)
+	if policy.probesFirst(kind) {
+		p.suspect(instance, detail)
+		return
+	}
+	p.takeOutOfService(instance, "quarantined after repeated failures", detail)
+}
 
-	p.log.Warn("instance quarantined",
-		"instance", instance, "source", source, "kind", kind, "reason", reason)
-	p.events.Instance(stats.EventQuarantine, instance,
-		"quarantined after repeated failures", failureDetail(source, kind, reason))
+// takeOutOfService moves the sessions off an instance that has just been
+// quarantined and sets about repairing it.
+func (p *Pool) takeOutOfService(instance int, message, detail string) {
+	p.log.Warn("instance quarantined", "instance", instance, "reason", detail)
+	p.events.Instance(stats.EventQuarantine, instance, message, detail)
 
 	// Sessions are unpinned now rather than when they next ask, so a caller
 	// never gets handed an instance already known to be bad.

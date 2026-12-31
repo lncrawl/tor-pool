@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 )
@@ -300,8 +299,8 @@ func TestReadConnectRequestDomainStaysUnresolved(t *testing.T) {
 	}
 	// A domain must survive as a domain, or DNS resolution leaks to the host
 	// instead of happening inside Tor.
-	if tgt.host != "example.com" || tgt.atyp != atypDomain {
-		t.Errorf("target = %+v, want example.com as a domain", tgt)
+	if tgt.host != "example.com" {
+		t.Errorf("target = %+v, want example.com unresolved", tgt)
 	}
 	if tgt.port != 443 {
 		t.Errorf("port = %d, want 443", tgt.port)
@@ -364,108 +363,5 @@ func TestReadConnectRequestRejectsUnknownAddressType(t *testing.T) {
 
 	if _, err := readConnectRequest(server); err == nil {
 		t.Fatal("expected an error for an unknown address type")
-	}
-}
-
-func TestEncodeConnectRequestPreservesDomain(t *testing.T) {
-	got, err := encodeConnectRequest(target{host: "example.com", port: 443, atyp: atypDomain})
-	if err != nil {
-		t.Fatalf("encodeConnectRequest: %v", err)
-	}
-	want := []byte{socks5Version, cmdConnect, 0x00, atypDomain, 11}
-	want = append(want, "example.com"...)
-	want = append(want, 0x01, 0xbb)
-	if !bytes.Equal(got, want) {
-		t.Errorf("encoded = %v\nwant     %v", got, want)
-	}
-}
-
-func TestEncodeConnectRequestIPv6(t *testing.T) {
-	got, err := encodeConnectRequest(target{host: "2001:db8::1", port: 80, atyp: atypIPv6})
-	if err != nil {
-		t.Fatalf("encodeConnectRequest: %v", err)
-	}
-	if got[3] != atypIPv6 {
-		t.Errorf("address type = %#x, want IPv6", got[3])
-	}
-	if len(got) != 4+net.IPv6len+2 {
-		t.Errorf("length = %d, want %d", len(got), 4+net.IPv6len+2)
-	}
-}
-
-func TestEncodeConnectRequestRejectsOverlongDomain(t *testing.T) {
-	long := bytes.Repeat([]byte("a"), 300)
-	if _, err := encodeConnectRequest(target{host: string(long), port: 80, atyp: atypDomain}); err == nil {
-		t.Fatal("expected an error: the wire format caps a domain at 255 bytes")
-	}
-}
-
-func TestReadConnectReplySuccessDrainsBoundAddress(t *testing.T) {
-	client, server := newClientServer(t)
-
-	go func() {
-		// Success, IPv4 bound address, then a byte of tunnelled payload.
-		_, _ = server.Write([]byte{socks5Version, replySuccess, 0x00, atypIPv4, 1, 2, 3, 4, 0x1f, 0x90})
-		_, _ = server.Write([]byte{'H'})
-	}()
-
-	if err := readConnectReply(client); err != nil {
-		t.Fatalf("readConnectReply: %v", err)
-	}
-
-	// The stream must now sit exactly at the start of the payload; a bound
-	// address left undrained would desynchronise everything after it.
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(client, buf); err != nil {
-		t.Fatalf("reading payload: %v", err)
-	}
-	if buf[0] != 'H' {
-		t.Errorf("payload = %q, want 'H' — bound address was not drained correctly", buf[0])
-	}
-}
-
-func TestReadConnectReplyFailureIsTypedAndDrains(t *testing.T) {
-	client, server := newClientServer(t)
-
-	go func() {
-		_, _ = server.Write([]byte{socks5Version, 0x04, 0x00, atypIPv4, 0, 0, 0, 0, 0, 0})
-	}()
-
-	err := readConnectReply(client)
-	if err == nil {
-		t.Fatal("expected an error for a host-unreachable reply")
-	}
-
-	// The error must be typed: an upstream refusal is scored against the
-	// instance, unlike a client-side protocol error.
-	var upstreamErr *UpstreamError
-	if !errors.As(err, &upstreamErr) {
-		t.Fatalf("error is %T, want *UpstreamError", err)
-	}
-	if upstreamErr.Code != 0x04 {
-		t.Errorf("Code = %#x, want 0x04", upstreamErr.Code)
-	}
-	if !strings.Contains(upstreamErr.Error(), "host unreachable") {
-		t.Errorf("error text should name the condition, got %q", upstreamErr.Error())
-	}
-}
-
-func TestReadConnectReplyDomainBoundAddress(t *testing.T) {
-	client, server := newClientServer(t)
-
-	go func() {
-		host := "relay.local"
-		reply := []byte{socks5Version, replySuccess, 0x00, atypDomain, byte(len(host))}
-		reply = append(reply, host...)
-		reply = append(reply, 0, 80, 'X')
-		_, _ = server.Write(reply)
-	}()
-
-	if err := readConnectReply(client); err != nil {
-		t.Fatalf("readConnectReply: %v", err)
-	}
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(client, buf); err != nil || buf[0] != 'X' {
-		t.Errorf("variable-length bound address not drained correctly (read %q, err %v)", buf, err)
 	}
 }

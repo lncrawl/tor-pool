@@ -139,6 +139,38 @@ func TestExitTTLZeroIsValidAndDisablesTheSchedule(t *testing.T) {
 	}
 }
 
+func TestProbeSettings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		interval, target string
+		wantErr          string
+	}{
+		"off":                          {interval: "0"},
+		"off with a broken target":     {interval: "0", target: "nonsense"},
+		"a host of the operator's own": {interval: "1m", target: "status.example.com:80"},
+		"an address":                   {interval: "1m", target: "[2001:db8::1]:443"},
+		"too often":                    {interval: "1s", wantErr: "PROBE_INTERVAL"},
+		"negative":                     {interval: "-1m", wantErr: "PROBE_INTERVAL"},
+		"no port":                      {interval: "1m", target: "example.com", wantErr: "PROBE_TARGET"},
+		"a URL":                        {interval: "1m", target: "https://example.com", wantErr: "PROBE_TARGET"},
+		"port out of range":            {interval: "1m", target: "example.com:70000", wantErr: "PROBE_TARGET"},
+		"no host":                      {interval: "1m", target: ":443", wantErr: "PROBE_TARGET"},
+		// It would pass every probe without an exit relay being involved.
+		"an onion service": {interval: "1m", target: "example.ONION.:80", wantErr: "PROBE_TARGET"},
+	} {
+		vars := map[string]string{"PROBE_INTERVAL": tc.interval}
+		if tc.target != "" {
+			vars["PROBE_TARGET"] = tc.target
+		}
+		_, err := loadFrom(env(vars))
+		switch {
+		case tc.wantErr == "" && err != nil:
+			t.Errorf("%s: %v, want it accepted", name, err)
+		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+			t.Errorf("%s: %v, want an error naming %s", name, err, tc.wantErr)
+		}
+	}
+}
+
 func TestEmptyHTTPPortDisablesListener(t *testing.T) {
 	c, err := loadFrom(env(map[string]string{"HTTP_PORT": ""}))
 	if err != nil {

@@ -130,15 +130,15 @@ func (p *Pool) nextScheduledRotation(candidates []int, sessions map[int]int, now
 	return best, best >= 0
 }
 
-// resetExitAge restarts an instance's identity clock, for a caller that has just
-// given it a new exit by some route other than a rotation.
+// resetExitAge starts a new identity, for a caller that has just given the instance
+// a new exit by some route other than a rotation.
 //
 // A restart is the case: it discards guards and circuits, so the exit that comes
 // back is not the one the clock was measuring, and leaving it running would
 // rotate a brand-new identity moments after it arrived.
 func (p *Pool) resetExitAge(instance int) {
 	p.mu.Lock()
-	p.stateLocked(instance).exitSince = time.Now()
+	p.stateLocked(instance).newIdentity(time.Now())
 	p.mu.Unlock()
 }
 

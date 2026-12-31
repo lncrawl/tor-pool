@@ -294,15 +294,21 @@ type InstanceView struct {
 	// false it is inferred from the circuits tor is holding, several of which it
 	// built preemptively and no request may ever use.
 	ExitConfirmed bool `json:"exit_confirmed"`
+	// ExitSharedWith names the instances confirmed to leave through the same IP.
+	// Tor picks relays for each instance alone, so nothing prevents it, and the pool
+	// then offers fewer identities than it has instances.
+	ExitSharedWith []int `json:"exit_shared_with,omitempty"`
 	// PinnedExit is the relay this instance is locked to, when PIN_EXIT_RELAY is
 	// on. Empty means tor is choosing exits for itself.
 	PinnedExit string `json:"pinned_exit"`
 	// RotatePending says the exit identity has outlived EXIT_TTL and the instance
 	// is queued: it rotates as soon as no session is pinned to it. Reported
 	// because Sessions is then the explanation for why it has not.
-	RotatePending bool                 `json:"rotate_pending"`
-	Health        pool.HealthView      `json:"health"`
-	Totals        stats.InstanceTotals `json:"totals"`
+	RotatePending bool `json:"rotate_pending"`
+	// Probe is the latest probe of the current exit, or null before there was one.
+	Probe  *pool.ProbeView      `json:"probe"`
+	Health pool.HealthView      `json:"health"`
+	Totals stats.InstanceTotals `json:"totals"`
 }
 
 func (s *Server) instanceViews() []InstanceView {
@@ -310,6 +316,7 @@ func (s *Server) instanceViews() []InstanceView {
 	counts := s.pool.SessionsPerInstance()
 	health := s.pool.Health()
 	pending := s.pool.RotationPending()
+	probes := s.pool.Probes()
 	collector := s.pool.Stats()
 
 	out := make([]InstanceView, 0, len(instances))
@@ -338,8 +345,34 @@ func (s *Server) instanceViews() []InstanceView {
 			Health:        health[id],
 			Totals:        collector.Instance(id),
 		})
+		if probe, ok := probes[id]; ok {
+			out[len(out)-1].Probe = &probe
+		}
 	}
+	markSharedExits(out)
 	return out
+}
+
+// markSharedExits fills in ExitSharedWith. An exit that is only a guess is left
+// out: the next connection may well leave through another one.
+func markSharedExits(views []InstanceView) {
+	byIP := make(map[string][]int, len(views))
+	for i := range views {
+		if v := &views[i]; v.ExitConfirmed && v.ExitIP != "" {
+			byIP[v.ExitIP] = append(byIP[v.ExitIP], v.ID)
+		}
+	}
+	for i := range views {
+		v := &views[i]
+		if !v.ExitConfirmed {
+			continue
+		}
+		for _, id := range byIP[v.ExitIP] {
+			if id != v.ID {
+				v.ExitSharedWith = append(v.ExitSharedWith, id)
+			}
+		}
+	}
 }
 
 func (s *Server) handleInstances(w http.ResponseWriter, _ *http.Request) {

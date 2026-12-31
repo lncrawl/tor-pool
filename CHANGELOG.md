@@ -4,6 +4,18 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
+## [Unreleased]
+
+### Added
+
+- **Idle instances are probed.** After `PROBE_INTERVAL` without traffic, 5 minutes by default, the pool opens a connection through an instance to `PROBE_TARGET` and closes it again without sending anything. That confirms the exit IP, which used to stay unknown until the first request, and a dead exit is replaced before a caller meets it. If no other instance reaches the target either, none is blamed. **This is the first traffic the pool makes on its own**, to `check.torproject.org:443` unless you change it. Set `PROBE_INTERVAL=0` to turn it off.
+- **Instances that share an exit IP are reported** as `exit_shared_with` in the API, in the dashboard, and through the `torpool_distinct_exits` metric.
+- **`probe` in each instance's API answer**, with `torpool_instance_probe_success` and `torpool_instance_probe_latency_ms`.
+
+### Changed
+
+- **Failed connections no longer quarantine an instance whose exit works.** A client going through a list of dead hosts could quarantine the whole pool in seconds. The pool now probes the instance first and drops those failures if it gets through. Captchas, blocks and unclassified reports still act at once.
+
 ## [0.5.1] - 2026-12-28
 
 ### Fixed

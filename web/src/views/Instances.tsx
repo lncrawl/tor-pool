@@ -110,6 +110,15 @@ export function Instances() {
               <Tag>rotate queued</Tag>
             </Tooltip>
           )}
+          {/* Counted, not read from probe.ok: traffic that got through since then
+              clears the count and settles the matter. */}
+          {r.probe && r.probe.consecutive_failures > 0 && (
+            <Tooltip
+              title={`The pool's own test connection failed ${r.probe.consecutive_failures} time(s) in a row: ${r.probe.error ?? 'no reason given'}`}
+            >
+              <Tag color="orange">probe failing</Tag>
+            </Tooltip>
+          )}
         </Space>
       ),
       filters: [
@@ -145,6 +154,11 @@ export function Instances() {
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                 {r.exit_confirmed ? detail : detail || 'not yet used by traffic'}
               </Typography.Text>
+              {r.exit_shared_with && (
+                <Tag color="gold" style={{ marginTop: 2 }}>
+                  same exit as {r.exit_shared_with.map((id) => `#${id}`).join(', ')}
+                </Tag>
+              )}
             </Space>
           );
           if (r.exit_confirmed) {
@@ -157,7 +171,7 @@ export function Instances() {
             );
           }
           return (
-            <Tooltip title="Tor's current best circuit, but no request has used it yet. The first request through this instance confirms or replaces it.">
+            <Tooltip title="Tor's current best circuit, but no request has used it yet. The next connection through this instance, from a caller or a probe, confirms or replaces it.">
               {cell}
             </Tooltip>
           );
@@ -167,7 +181,7 @@ export function Instances() {
         // than leaving the column blank as if nothing were known.
         if (r.retired_exit_ip) {
           return (
-            <Tooltip title="Retired by a rotation. The next request through this instance picks a new exit.">
+            <Tooltip title="Retired by a rotation. The next connection through this instance, from a caller or a probe, picks a new exit.">
               <Space direction="vertical" size={0}>
                 <Typography.Text code delete type="secondary">
                   {r.retired_exit_ip}
@@ -238,8 +252,17 @@ export function Instances() {
       key: 'latency',
       width: 100,
       sorter: (a, b) => a.totals.latency_ms - b.totals.latency_ms,
-      render: (_, r) =>
-        r.totals.latency_ms > 0 ? `${r.totals.latency_ms.toFixed(0)} ms` : '—',
+      render: (_, r) => {
+        if (r.totals.latency_ms > 0) return `${r.totals.latency_ms.toFixed(0)} ms`;
+        if (r.probe?.ok) {
+          return (
+            <Tooltip title="Measured by a probe. Nothing has been proxied through this instance yet.">
+              <Typography.Text type="secondary">{r.probe.latency_ms.toFixed(0)} ms</Typography.Text>
+            </Tooltip>
+          );
+        }
+        return '—';
+      },
     },
     {
       title: 'Traffic',

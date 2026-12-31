@@ -55,7 +55,6 @@ const maxDomainLen = 255
 type target struct {
 	host string // domain or IP literal
 	port int
-	atyp byte
 }
 
 func (t target) String() string { return net.JoinHostPort(t.host, strconv.Itoa(t.port)) }
@@ -221,8 +220,7 @@ func readConnectRequest(conn net.Conn) (target, error) {
 		return t, fmt.Errorf("unsupported command %#x", header[1])
 	}
 
-	t.atyp = header[3]
-	switch t.atyp {
+	switch header[3] {
 	case atypIPv4:
 		addr := make([]byte, net.IPv4len)
 		if _, err := io.ReadFull(conn, addr); err != nil {
@@ -250,7 +248,7 @@ func readConnectRequest(conn net.Conn) (target, error) {
 		t.host = string(name)
 	default:
 		writeSocksReply(conn, replyAddrNotSupported)
-		return t, fmt.Errorf("unsupported address type %#x", t.atyp)
+		return t, fmt.Errorf("unsupported address type %#x", header[3])
 	}
 
 	portBytes := make([]byte, 2)

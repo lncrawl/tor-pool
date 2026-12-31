@@ -26,6 +26,13 @@ A `rotate queued` tag means that exit has outlived `EXIT_TTL` and the instance i
 for its sessions to finish before it rotates — the session count in the same row is the
 reason, and it is not a fault.
 
+`probe failing` means the pool's own [test connection](configuration.md#probing) through that
+instance did not get through; hover it for the reason. On one instance, that exit is about to
+be replaced. On all of them, `PROBE_TARGET` or your own network is down.
+
+`same exit as #3` means both instances were confirmed to leave through one IP, so the pool
+has fewer identities than instances. Rotate one of them if you need them to differ.
+
 **Sessions** answers "why does this caller keep failing". Find the key, see which
 instance it is pinned to, cross-reference in Instances.
 
@@ -37,7 +44,9 @@ trigger.
 `/health` returns 503 and clients get an immediate failure rather than a hang.
 
 1. Check Events for what quarantined them. All at once usually means the *target* is
-   blocking your whole IP range, or your egress is broken — not the instances.
+   blocking your whole IP range, or your egress is broken — not the instances. A reason that
+   ends in "and a probe failed" means the pool could not reach `PROBE_TARGET` through that
+   instance either.
 2. If it was a burst of client-reported failures against one site, your thresholds may
    be too tight for that target. Raise `QUARANTINE_FAILURES`. Check what the reports said
    first: a wall of `rate_limited` means your callers are too fast for the target rather
@@ -171,6 +180,12 @@ From `/metrics`:
   instance is to being taken out of rotation, which the report count alone does not say.
 - `torpool_instance_remediations_total` — climbing steadily means the ladder is
   thrashing; the thresholds are probably too tight.
+- `torpool_instance_probe_success`: `0` on every instance at once means the probe target or
+  your network is down. The series starts with the first probe of an exit, so a missing one
+  is not a failure.
+- `torpool_distinct_exits` against `torpool_instances_routable`: how many different exit IPs
+  the pool really has. It is lower for a while after a start or a rotation, until each exit
+  has been confirmed.
 
 `/health` and `/metrics` answer without a credential, so a probe needs no configuration.
 

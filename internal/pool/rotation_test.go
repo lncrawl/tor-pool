@@ -13,11 +13,13 @@ import (
 
 // newTestPool builds a pool over an empty fleet. Nothing here starts a tor
 // process; these tests exercise the bookkeeping that decides what happens to
-// requests and health around a rotation.
+// requests and health around a rotation. Probing is off, since there is nothing to
+// probe.
 func newTestPool(t *testing.T) *Pool {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
+	cfg.ProbeInterval = 0
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return New(&cfg, tor.NewFleet(tor.FleetOptions{
 		SocksPortFor:   cfg.InstanceSocksPort,

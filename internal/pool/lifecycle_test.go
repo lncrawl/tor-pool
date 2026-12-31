@@ -1,9 +1,11 @@
 package pool
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sync"
@@ -21,16 +23,37 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// newFakePool runs a pool of size fake tors, all of them ready.
+// newFakePool runs a pool of size fake tors, all of them ready. Probing is off
+// unless adjust turns it on, so that failures to connect quarantine by themselves.
 func newFakePool(t testing.TB, size int, adjust func(*config.Config)) *Pool {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
+	cfg.ProbeInterval = 0
 	if adjust != nil {
 		adjust(&cfg)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
+	// A port that was free when it was picked can be gone when the fake binds it,
+	// because other tests run alongside. That fake dies at launch and nothing here
+	// would start it again, so the fleet is replaced by one on other ports.
+	const attempts = 5
+	for attempt := 1; ; attempt++ {
+		fleet, err := startFakeFleet(t, size, &cfg, log)
+		if err == nil {
+			p := New(&cfg, fleet, log)
+			p.ctx = t.Context()
+			return p
+		}
+		if attempt == attempts {
+			t.Fatalf("start fleet: %v", err)
+		}
+	}
+}
+
+func startFakeFleet(t testing.TB, size int, cfg *config.Config, log *slog.Logger) (*tor.Fleet, error) {
+	t.Helper()
 	var mu sync.Mutex
 	ports := map[string]int{}
 	port := func(kind string) func(int) int {
@@ -39,12 +62,7 @@ func newFakePool(t testing.TB, size int, adjust func(*config.Config)) *Pool {
 			defer mu.Unlock()
 			key := fmt.Sprint(kind, index)
 			if ports[key] == 0 {
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				ports[key] = ln.Addr().(*net.TCPAddr).Port
-				_ = ln.Close()
+				ports[key] = freePort(t)
 			}
 			return ports[key]
 		}
@@ -55,12 +73,29 @@ func newFakePool(t testing.TB, size int, adjust func(*config.Config)) *Pool {
 		ExtraTorConfig: cfg.ExtraTorConfig,
 	}, log)
 	t.Cleanup(func() { _ = fleet.Stop() })
-	if err := fleet.Start(t.Context()); err != nil {
-		t.Fatalf("start fleet: %v", err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := fleet.Start(ctx); err != nil {
+		_ = fleet.Stop()
+		return nil, err
 	}
-	p := New(&cfg, fleet, log)
-	p.ctx = t.Context()
-	return p
+	return fleet, nil
+}
+
+// freePort picks at random, and below the range the kernel hands out for itself:
+// every connection the other tests open would compete for a port in there.
+func freePort(t testing.TB) int {
+	t.Helper()
+	for range 100 {
+		port := 22000 + rand.IntN(10000)
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			_ = ln.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
 }
 
 func waitFor(t *testing.T, what string, done func() bool) {

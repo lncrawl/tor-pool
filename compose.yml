@@ -69,6 +69,11 @@ services:
       # is rotated. Off by default: the instance then depends on that one relay.
       PIN_EXIT_RELAY: '${PIN_EXIT_RELAY:-false}'
 
+      # Test an instance through its own exit after this long without traffic. This
+      # is the only traffic the pool makes by itself; 0 turns it off.
+      PROBE_INTERVAL: '${PROBE_INTERVAL:-5m}'
+      PROBE_TARGET: '${PROBE_TARGET:-check.torproject.org:443}'
+
       LOG_LEVEL: '${LOG_LEVEL:-info}'
 
     ports:

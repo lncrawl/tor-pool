@@ -37,7 +37,7 @@ exercises whatever you touched. See [docs/development.md](docs/development.md).
 cmd/torpool/       entrypoint: env → wire → run → graceful shutdown
 internal/auth/     credential store (one JSON file), hand-written HS256, tokens, scopes
 internal/config/   env parsing, defaults, validation. The one source of truth for defaults.
-internal/tor/      torrc rendering, the control-port client, tor process supervision
+internal/tor/      torrc rendering, the control-port and SOCKS clients, tor process supervision
 internal/pool/     instance state machine, session table, assignment, remediation ladder
 internal/proxy/    SOCKS5 and HTTP proxy listeners, byte relay with accounting
 internal/stats/    rolling time-series rings, Prometheus exposition
@@ -232,6 +232,14 @@ isn't.
     and a quarantine. The first failure per destination still counts, because an exit
     that cannot resolve anything fails for every name and has to be noticed. Replies about
     the path, a general failure or a timeout, count every time.
+28. **A probe is neither traffic nor a failure report.** It pins no session, which would hold
+    up `EXIT_TTL`; it does not call `RecordSuccess`, which would end a probation no caller has
+    tested; and its failures never reach `health.recordFailure`, or `PROBE_TARGET` going down
+    would quarantine the whole pool. A scheduled probe may condemn an instance only after
+    another instance has reached the target. `RecordFailure` runs on request paths, so the
+    probe it asks for before a quarantine is started and never waited for. A result belongs to
+    one exit identity: `newIdentity` replaces the record, and a probe that outlives its exit
+    reports to the old one.
 
 ## Skills
 

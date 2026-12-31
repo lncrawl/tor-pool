@@ -496,17 +496,7 @@ func httpTarget(req *http.Request) (target, error) {
 		return target{}, fmt.Errorf("invalid port %q", portStr)
 	}
 
-	t := target{host: hostname, port: port, atyp: atypDomain}
-	// Preserve a literal IP as a literal, but keep hostnames as names so DNS
-	// resolution happens inside Tor.
-	if ip := net.ParseIP(hostname); ip != nil {
-		if ip.To4() != nil {
-			t.atyp = atypIPv4
-		} else {
-			t.atyp = atypIPv6
-		}
-	}
-	return t, nil
+	return target{host: hostname, port: port}, nil
 }
 
 // forwardRequest writes a non-CONNECT request to the upstream connection in

@@ -72,6 +72,8 @@ func (p *Pool) SampleExit(instance int) {
 	recent := now.Sub(st.lastExitSample) < exitSampleDebounce
 	if !recent {
 		st.lastExitSample = now
+		// A connection got through, whatever the last probe ran into.
+		st.probe.last.Failures = 0
 	}
 	p.mu.Unlock()
 	if recent {

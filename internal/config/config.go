@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -130,6 +131,14 @@ type Config struct {
 	RemediationBackoff    time.Duration
 	MaxRemediationBackoff time.Duration
 
+	// ProbeInterval is how long an instance may go without traffic before the pool
+	// opens a connection of its own through it, to confirm the exit and to find a
+	// dead one before a caller does. The same probe is asked for a second opinion
+	// before failed connections quarantine an instance. Zero disables both.
+	ProbeInterval time.Duration
+	// ProbeTarget is the host:port probes connect to. Nothing is sent to it.
+	ProbeTarget string
+
 	// Tor circuit policy
 	ExitNodes           string
 	ExcludeExitNodes    string
@@ -227,6 +236,13 @@ func Defaults() Config {
 		RemediationBackoff:    30 * time.Second,
 		MaxRemediationBackoff: 10 * time.Minute,
 
+		// Long enough that an idle pool costs the target a connection a minute, and
+		// well inside EXIT_TTL so an exit that dies in between is still found.
+		ProbeInterval: 5 * time.Minute,
+		// Run by the Tor Project for clients to check their circuits against, so it
+		// expects connections from exits and never refuses them for being exits.
+		ProbeTarget: "check.torproject.org:443",
+
 		// Tor's own default is 10 minutes, which silently breaks the promise
 		// this pool makes: a caller stays pinned to one instance, but that
 		// instance would swap exits underneath it every 10 minutes. For a
@@ -277,6 +293,31 @@ func (c *Config) InstanceControlPort(i int) int {
 // instancePortBlock is the gap between the SOCKS and control port blocks. It
 // also caps how large a single pool may grow.
 const instancePortBlock = 500
+
+// minProbeInterval keeps a typo from turning the pool into a load test of a server
+// that most likely belongs to somebody else.
+const minProbeInterval = 10 * time.Second
+
+// ProbeAddress splits ProbeTarget into the host and port to connect to.
+func (c *Config) ProbeAddress() (host string, port int, err error) {
+	host, portText, err := net.SplitHostPort(c.ProbeTarget)
+	if err != nil {
+		return "", 0, fmt.Errorf("PROBE_TARGET: %q is not host:port", c.ProbeTarget)
+	}
+	port, err = strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("PROBE_TARGET: %q is not a valid port", portText)
+	}
+	switch {
+	case host == "":
+		return "", 0, errors.New("PROBE_TARGET: the host is missing")
+	case strings.HasSuffix(strings.ToLower(strings.TrimSuffix(host, ".")), ".onion"):
+		// Tor reaches one without an exit relay, so every probe would pass and none
+		// would say anything about the exit.
+		return "", 0, errors.New("PROBE_TARGET: an onion service does not use an exit, name an ordinary host")
+	}
+	return host, port, nil
+}
 
 // ValidatePoolSize reports whether size is a pool this configuration could
 // actually run: every port an instance needs has to fit under 65535 and stay clear
@@ -351,6 +392,8 @@ func loadFrom(look lookupFunc) (Config, error) {
 	collect(envDuration(look, "ESCALATION_WINDOW", &c.EscalationWindow))
 	collect(envDuration(look, "REMEDIATION_BACKOFF", &c.RemediationBackoff))
 	collect(envDuration(look, "MAX_REMEDIATION_BACKOFF", &c.MaxRemediationBackoff))
+	collect(envDuration(look, "PROBE_INTERVAL", &c.ProbeInterval))
+	collect(envString(look, "PROBE_TARGET", &c.ProbeTarget))
 
 	collect(envString(look, "TOR_EXIT_NODES", &c.ExitNodes))
 	collect(envString(look, "TOR_EXCLUDE_EXIT_NODES", &c.ExcludeExitNodes))
@@ -457,6 +500,13 @@ func (c *Config) Validate() error {
 	if c.MaxRemediationBackoff < c.RemediationBackoff {
 		bad("MAX_REMEDIATION_BACKOFF (%s) cannot be shorter than REMEDIATION_BACKOFF (%s)",
 			c.MaxRemediationBackoff, c.RemediationBackoff)
+	}
+	if c.ProbeInterval != 0 && c.ProbeInterval < minProbeInterval {
+		bad("PROBE_INTERVAL must be at least %s, got %s (0 disables probing)",
+			minProbeInterval, c.ProbeInterval)
+	}
+	if _, _, err := c.ProbeAddress(); err != nil && c.ProbeInterval != 0 {
+		errs = append(errs, err)
 	}
 	if c.MaxCircuitDirtiness <= 0 {
 		bad("TOR_MAX_CIRCUIT_DIRTINESS must be positive")

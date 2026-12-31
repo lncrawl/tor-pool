@@ -227,11 +227,41 @@ Two thresholds, because they catch different failures:
 Tune both down for an aggressive target site, up if you see healthy instances being
 quarantined for transient network noise.
 
+Failed *connections* go through one more step. A dial that times out says as much about the
+destination as about the exit, so before they quarantine an instance the pool opens a
+connection of its own through it. If that works, the failures are dropped and the instance
+stays in service. Reports of a captcha or a block are acted on at once, because those came
+back through the exit. See the next section.
+
 `ESCALATION_WINDOW` is how long a remediation is remembered. Fail again inside it and
 the ladder escalates; fail long after and it starts again at the cheapest rung.
 
 `REMEDIATION_BACKOFF` and `MAX_REMEDIATION_BACKOFF` bound the delay on the last rung, so
 a permanently broken instance stops consuming restarts.
+
+## Probing
+
+An idle instance knows little about itself. Tor only confirms which exit it uses while a
+connection is open, and a dead exit looks the same as a healthy one until something tries to
+use it. So an instance that has carried no traffic for `PROBE_INTERVAL` is probed: the pool
+connects through it to `PROBE_TARGET`, reads the exit relay while the connection is open,
+notes how long it took, and closes it. Nothing is sent.
+
+A probe is not a request. It pins no session, so it never holds up `EXIT_TTL`. It counts
+neither as a failure nor as the success that ends a probation. What it can do is take an
+instance out of service: when probes keep failing and **another instance still reaches the
+target**, the instance is quarantined and repaired before a caller runs into it. If no other
+instance gets through either, the target or your own network is what is down, and nobody is
+blamed. A pool of one instance therefore only reports failed probes.
+
+`PROBE_TARGET` is a `host:port`. The default is run by the Tor Project for clients to check
+their circuits against. Point it at a host of your own if you prefer, but pick one that
+accepts connections from Tor exits: one that refuses some of them makes working instances
+look broken. An onion service is refused, since reaching one involves no exit.
+
+`PROBE_INTERVAL=0` turns all of it off, including the check before a quarantine. The pool
+then makes no connections of its own, and failed connections quarantine an instance
+directly.
 
 ## Circuit policy
 

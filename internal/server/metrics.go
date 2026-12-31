@@ -135,6 +135,39 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			inst.ID, inst.Totals.LatencyMS)
 	}
 
+	exits := make(map[string]bool, len(instances))
+	for i := range instances {
+		if inst := &instances[i]; inst.ExitConfirmed && inst.ExitIP != "" {
+			exits[inst.ExitIP] = true
+		}
+	}
+	metric(&b, "torpool_distinct_exits", "gauge",
+		"Different exit IPs that traffic or a probe has confirmed across the pool.")
+	fmt.Fprintf(&b, "torpool_distinct_exits %d\n", len(exits))
+
+	// Both probe series start with the first probe of an exit. A 0 before that would
+	// read as a failure.
+	metric(&b, "torpool_instance_probe_success", "gauge",
+		"1 if the latest probe of the current exit got through, 0 if it failed.")
+	for i := range instances {
+		if inst := &instances[i]; inst.Probe != nil {
+			value := 0
+			if inst.Probe.OK {
+				value = 1
+			}
+			fmt.Fprintf(&b, "torpool_instance_probe_success{instance=\"%d\"} %d\n", inst.ID, value)
+		}
+	}
+
+	metric(&b, "torpool_instance_probe_latency_ms", "gauge",
+		"Time the latest successful probe took to connect through each instance.")
+	for i := range instances {
+		if inst := &instances[i]; inst.Probe != nil && inst.Probe.OK {
+			fmt.Fprintf(&b, "torpool_instance_probe_latency_ms{instance=\"%d\"} %.2f\n",
+				inst.ID, inst.Probe.LatencyMS)
+		}
+	}
+
 	metric(&b, "torpool_instance_remediations_total", "counter",
 		"Remediations applied per instance.")
 	for i := range instances {

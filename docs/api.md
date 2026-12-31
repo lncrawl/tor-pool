@@ -169,6 +169,7 @@ while one is running starts nothing and answers `{"rotating": 0, "in_progress": 
   "exit_ip": "185.220.101.5", "exit_country": "DE", "exit_nickname": "SomeRelay",
   "retired_exit_ip": "", "exit_confirmed": true, "pinned_exit": "",
   "rotate_pending": false,
+  "probe": { "at": "2026-07-27T21:04:11Z", "ok": true, "latency_ms": 812.4, "consecutive_failures": 0 },
   "health": {
     "state": "healthy", "failures_in_window": 0, "consecutive_failures": 0,
     "failure_score": 0, "quarantine_score": 10,
@@ -188,8 +189,12 @@ rotation while Tor rebuilds.
 `exit_confirmed` says whether traffic has actually left through it. Tor holds several
 exit-bearing circuits at once and keeps building more preemptively, so with no stream
 attached the answer is inferred from whichever it is holding — a relay no request may ever
-use. An inferred exit never replaces a confirmed one; the first request through the
-instance confirms or corrects it. Treat `false` as "probably this".
+use. An inferred exit never replaces a confirmed one; the first connection through the
+instance, from a caller or a [probe](configuration.md#probing), confirms or corrects it.
+Treat `false` as "probably this".
+
+`exit_shared_with` lists the other instances confirmed to leave through the same IP, for
+example `[3]`. It is left out when there are none.
 
 `pinned_exit` is the relay the instance is locked to when `PIN_EXIT_RELAY` is on, and empty
 otherwise. While it is set, `exit_ip` is a promise about the next request too.
@@ -200,6 +205,11 @@ discarded so a dashboard can show what it *was*. Never read it as the current ex
 `rotate_pending` says this exit identity has outlived `EXIT_TTL` and the instance is queued
 for rotation, which happens as soon as nothing is pinned to it — so `sessions` on the same
 object is the reason it has not yet. Always `false` when `EXIT_TTL` is `0`.
+
+`probe` is the pool's own latest connection through the current exit, and `null` until there
+has been one. `latency_ms` is the time to connect through Tor, or `0` when the probe failed,
+and `error` then says why. `consecutive_failures` goes back to `0` as soon as anything gets
+through, a caller's connection included. Probes appear in neither `health` nor `totals`.
 
 `state` is one of `starting`, `healthy`, `degraded`, `probation`, `quarantined`,
 `remediating`.

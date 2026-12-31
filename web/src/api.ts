@@ -43,6 +43,17 @@ export interface InstanceTotals {
   latency_ms: number;
 }
 
+// The latest connection the pool itself opened through an instance.
+export interface Probe {
+  at: string;
+  ok: boolean;
+  // Time to connect through Tor, 0 when the probe failed.
+  latency_ms: number;
+  // Failed probes since something last got through, traffic included.
+  consecutive_failures: number;
+  error?: string;
+}
+
 export interface Instance {
   id: number;
   ready: boolean;
@@ -62,12 +73,17 @@ export interface Instance {
   // from the circuits tor is holding, several of which it built preemptively and
   // no request may ever use.
   exit_confirmed: boolean;
+  // Other instances confirmed to leave through the same IP. Absent when there are
+  // none.
+  exit_shared_with?: number[];
   // The relay this instance is locked to, when PIN_EXIT_RELAY is on.
   pinned_exit: string;
   // The exit identity has outlived EXIT_TTL and the instance is queued: it
   // rotates as soon as no session is pinned to it, so `sessions` is why it has
   // not yet.
   rotate_pending: boolean;
+  // Null until the current exit has been probed.
+  probe: Probe | null;
   health: Health;
   totals: InstanceTotals;
 }

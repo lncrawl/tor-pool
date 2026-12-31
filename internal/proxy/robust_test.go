@@ -244,7 +244,7 @@ func BenchmarkTunnel(b *testing.B) {
 	}()
 	b.ReportAllocs()
 	for b.Loop() {
-		conn, err := dialThroughInstance(context.Background(), ln.Addr().String(), target{host: "a.example", port: 80, atyp: atypDomain})
+		conn, err := dialThroughInstance(context.Background(), ln.Addr().String(), target{host: "a.example", port: 80})
 		if err != nil {
 			b.Fatal(err)
 		}

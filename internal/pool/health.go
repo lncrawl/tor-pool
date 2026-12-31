@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -193,6 +194,7 @@ func (r Rung) String() string {
 // than recomputed so ageing a failure out subtracts exactly what it added.
 type failure struct {
 	at     time.Time
+	kind   FailureKind
 	weight int
 }
 
@@ -206,8 +208,11 @@ type health struct {
 	// counter so the window can actually slide.
 	failures    []failure
 	consecutive int
-	bySource    map[FailureSource]int64
-	byKind      map[FailureKind]int64
+	// consecutiveTransport is how many of consecutive were failures to connect,
+	// which are the ones a probe can excuse.
+	consecutiveTransport int
+	bySource             map[FailureSource]int64
+	byKind               map[FailureKind]int64
 
 	rung Rung
 	// rungAttempts is how many remediations have been spent at the current rung,
@@ -236,14 +241,17 @@ type healthPolicy struct {
 	EscalationWindow time.Duration
 	Backoff          time.Duration
 	MaxBackoff       time.Duration
+	// ProbeFirst has a probe confirm a quarantine that failed connections call for.
+	ProbeFirst bool
 }
 
 // quarantineScore is the weighted score that takes an instance out of rotation:
 // MaxInWindow failures of the baseline weight, or fewer of a heavier kind.
 func (p healthPolicy) quarantineScore() int { return p.MaxInWindow * baselineWeight }
 
-// recordFailure adds a failure and reports whether the instance should now be
-// quarantined.
+// recordFailure adds a failure and reports whether the instance has now failed
+// enough to be quarantined. It is quarantined on the spot, except where the policy
+// wants a probe first: then the state is left for that to decide.
 //
 // The kind is what decides how much this one report counts. A captcha crosses
 // the threshold in two reports where an unclassified failure needs
@@ -265,7 +273,10 @@ func (h *health) recordFailure(source FailureSource, kind FailureKind, now time.
 	if kind.blamesExit() {
 		h.consecutive++
 	}
-	h.failures = append(h.failures, failure{at: now, weight: kind.weight(p)})
+	if kind == KindTransport {
+		h.consecutiveTransport++
+	}
+	h.failures = append(h.failures, failure{at: now, kind: kind, weight: kind.weight(p)})
 	h.pruneLocked(now, p.Window)
 
 	if h.state == StateQuarantined || h.state == StateRemediating {
@@ -282,17 +293,19 @@ func (h *health) recordFailure(source FailureSource, kind FailureKind, now time.
 			// the full threshold instead of being decisive.
 			return false
 		}
-		h.quarantineLocked(now)
+		if !p.probesFirst(kind) {
+			h.quarantineLocked(now)
+		}
 		return true
 	}
 
-	if h.consecutive >= p.MaxConsecutive || h.scoreLocked() >= p.quarantineScore() {
+	enough := h.consecutive >= p.MaxConsecutive || h.scoreLocked() >= p.quarantineScore()
+	if enough && !p.probesFirst(kind) {
 		h.quarantineLocked(now)
 		return true
 	}
-
 	h.state = StateDegraded
-	return false
+	return enough
 }
 
 // recordSuccess decays the failure score.
@@ -304,7 +317,7 @@ func (h *health) recordSuccess(now time.Time, window time.Duration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.consecutive = 0
+	h.consecutive, h.consecutiveTransport = 0, 0
 	h.pruneLocked(now, window)
 
 	if h.state == StateDegraded && len(h.failures) == 0 {
@@ -390,7 +403,7 @@ func (h *health) remediated(now time.Time) {
 
 	h.state = StateProbation
 	h.failures = h.failures[:0]
-	h.consecutive = 0
+	h.consecutive, h.consecutiveTransport = 0, 0
 	h.availableAt = now
 }
 
@@ -426,13 +439,42 @@ func (h *health) quarantine(now time.Time) {
 	h.quarantineLocked(now)
 }
 
+// condemn quarantines an instance that is in service, and reports false if it is
+// not, because then something else is already dealing with it.
+func (h *health) condemn(now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch h.state {
+	case StateHealthy, StateDegraded, StateProbation:
+		h.quarantineLocked(now)
+		return true
+	default:
+		return false
+	}
+}
+
+// excuse drops the failures to connect after a probe showed the exit still can.
+//
+// Everything a caller reported stays, and so does a probation: getting one
+// connection through is not the same as serving a request.
+func (h *health) excuse() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failures = slices.DeleteFunc(h.failures, func(f failure) bool { return f.kind == KindTransport })
+	h.consecutive -= h.consecutiveTransport
+	h.consecutiveTransport = 0
+	if h.state == StateDegraded && len(h.failures) == 0 {
+		h.state = StateHealthy
+	}
+}
+
 // release clears quarantine and all accumulated failures.
 func (h *health) release() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.state = StateHealthy
 	h.failures = h.failures[:0]
-	h.consecutive = 0
+	h.consecutive, h.consecutiveTransport = 0, 0
 	h.rung = RungNewnym
 	h.rungAttempts = 0
 	h.availableAt = time.Time{}

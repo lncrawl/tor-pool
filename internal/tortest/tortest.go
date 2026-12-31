@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,6 +34,24 @@ const (
 
 // exitFingerprint is the relay every fake circuit leaves through.
 const exitFingerprint = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+// deadExit is the file that says a fake's current exit reaches nothing.
+const deadExit = "dead-exit"
+
+// KillExit makes every connection through one fake fail from now on, until it is
+// given a new circuit or has its DataDirectory wiped, as with a real dead exit.
+func KillExit(dataDirectory string) error {
+	return os.WriteFile(filepath.Join(dataDirectory, deadExit), nil, 0o600)
+}
+
+// Connects reports how many connections one fake has been asked for.
+func Connects(dataDirectory string) int {
+	log, _ := os.ReadFile(filepath.Join(dataDirectory, connectLog))
+	return len(log)
+}
+
+// connectLog holds one byte per CONNECT, which is all a test counts them by.
+const connectLog = "connects"
 
 // Main runs the fake and exits if this process was launched as tor. Otherwise it
 // returns and the tests go ahead.
@@ -91,13 +110,22 @@ func run(torrc string) error {
 	if err != nil {
 		return err
 	}
-	go serve(socks, echo)
-	go serve(control, func(conn net.Conn) { command(conn, stalled, has(RefuseNewnym)) })
+	f := &fake{dir: dir, stalled: stalled, refuseNewnym: has(RefuseNewnym)}
+	go serve(socks, f.echo)
+	go serve(control, f.command)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	<-stop
 	return nil
+}
+
+// fake is one running stand-in for tor.
+type fake struct {
+	dir                   string
+	stalled, refuseNewnym bool
+	// streams counts the connections open right now, for stream-status.
+	streams atomic.Int64
 }
 
 func serve(ln net.Listener, handle func(net.Conn)) {
@@ -114,7 +142,7 @@ func serve(ln net.Listener, handle func(net.Conn)) {
 }
 
 // echo accepts any SOCKS5 CONNECT to a domain and sends back what it receives.
-func echo(conn net.Conn) {
+func (f *fake) echo(conn net.Conn) {
 	if _, err := io.ReadFull(conn, make([]byte, 3)); err != nil {
 		return
 	}
@@ -126,20 +154,38 @@ func echo(conn net.Conn) {
 	if _, err := io.ReadFull(conn, make([]byte, int(head[4])+2)); err != nil {
 		return
 	}
+	f.logConnect()
+	if _, err := os.Stat(filepath.Join(f.dir, deadExit)); err == nil {
+		_, _ = conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	f.streams.Add(1)
+	defer f.streams.Add(-1)
 	_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
 	_, _ = io.Copy(conn, conn)
 }
 
-func command(conn net.Conn, stalled, refuseNewnym bool) {
+func (f *fake) logConnect() {
+	log, err := os.OpenFile(filepath.Join(f.dir, connectLog), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = log.Write([]byte{'.'})
+	_ = log.Close()
+}
+
+func (f *fake) command(conn net.Conn) {
 	lines := bufio.NewScanner(conn)
 	for lines.Scan() {
 		verb, argument, _ := strings.Cut(lines.Text(), " ")
 		reply := "250 OK\r\n"
 		switch {
 		case verb == "GETINFO":
-			reply = info(argument, stalled)
-		case argument == "NEWNYM" && refuseNewnym:
+			reply = f.info(argument)
+		case argument == "NEWNYM" && f.refuseNewnym:
 			reply = "551 told to refuse\r\n"
+		case argument == "NEWNYM":
+			_ = os.Remove(filepath.Join(f.dir, deadExit))
 		}
 		if _, err := io.WriteString(conn, reply); err != nil {
 			return
@@ -147,11 +193,11 @@ func command(conn net.Conn, stalled, refuseNewnym bool) {
 	}
 }
 
-func info(key string, stalled bool) string {
+func (f *fake) info(key string) string {
 	switch {
 	case key == "status/bootstrap-phase":
 		progress := 100
-		if stalled {
+		if f.stalled {
 			progress = 50
 		}
 		return fmt.Sprintf("250-%s=NOTICE BOOTSTRAP PROGRESS=%d\r\n250 OK\r\n", key, progress)
@@ -159,6 +205,8 @@ func info(key string, stalled bool) string {
 		created := time.Now().UTC().Format("2006-01-02T15:04:05.000000")
 		return fmt.Sprintf("250+%s=\r\n1 BUILT $AAAA~g,$BBBB~m,$%s~e PURPOSE=GENERAL TIME_CREATED=%s\r\n.\r\n250 OK\r\n",
 			key, exitFingerprint, created)
+	case key == "stream-status" && f.streams.Load() > 0:
+		return fmt.Sprintf("250-%s=1 SUCCEEDED 1 example.com:443\r\n250 OK\r\n", key)
 	case strings.HasPrefix(key, "ns/id/"):
 		return fmt.Sprintf("250+%s=\r\nr exit id digest 2026-01-01 00:00:00 192.0.2.1 9001 0\r\n.\r\n250 OK\r\n", key)
 	default:

@@ -15,7 +15,7 @@ torpool (PID 1)
 | --- | --- |
 | `internal/config` | Environment parsing, defaults, validation |
 | `internal/auth` | The credential store, JWTs, tokens, scopes |
-| `internal/tor` | torrc rendering, the control-port client, process supervision |
+| `internal/tor` | torrc rendering, the control-port and SOCKS clients, process supervision |
 | `internal/pool` | Session pinning, instance selection, health, remediation |
 | `internal/proxy` | The two client-facing listeners and the byte relay |
 | `internal/stats` | Rolling time series and the audit log |
@@ -110,6 +110,28 @@ for its whole life and closing one would fail a request already in flight.
 Because a stream only exists during a request, the exit is sampled shortly after a
 connection is established, debounced per instance, plus a slow background refresh.
 
+## Probing idle instances
+
+All of that needs traffic. An instance nobody has used yet has no confirmed exit, and after
+a rotation Tor builds nothing until something asks for it. So the pool opens a connection of
+its own through an instance that has been idle for `PROBE_INTERVAL`, and through one that
+has just been given a new exit. The exit is read while that connection is open, the same way
+it is for a caller.
+
+This also shows when two instances have landed on the same exit. Tor chooses for each of
+them alone, so nothing prevents it, and the pool then offers fewer identities than
+`POOL_SIZE` says. It is reported as `exit_shared_with` and `torpool_distinct_exits`, and not
+acted on: rotating a working exit to improve a number would be a poor trade.
+
+A probe runs on its own goroutine and talks to the instance directly, past the session table
+and the request statistics. Its result belongs to one exit identity, so a probe that is
+still running when the instance rotates or restarts is ignored.
+
+**A failed probe is not a failure report.** `PROBE_TARGET` is a single destination, and
+scoring it like traffic would quarantine the whole pool on the day it goes down. Two things
+have to hold before an instance is taken out of service: several probes in a row have
+failed, and another instance reaches the target right now.
+
 ## Rotating on a schedule
 
 An instance's identity clock starts when it first becomes routable and restarts on every
@@ -170,6 +192,24 @@ not the IP, so rotating away from one spends a working exit and arrives at the n
 still throttled — while a captcha is the clearest evidence available that the exit itself
 is spent, and waiting for `QUARANTINE_FAILURES` of those means every report after the
 second is another request answered with a challenge.
+
+### Failures to connect get a second opinion
+
+A failed dial does not say which end was at fault. A caller working through a list of dead
+hosts used to quarantine each instance it was moved to in turn, and could empty a healthy
+pool in seconds. So when `transport` failures reach a threshold, a probe decides. If it gets
+through, those failures are forgotten and the instance stays in service. If it fails, the
+instance is quarantined as before. An instance on probation is treated the same way, and
+stays on probation if the probe gets through.
+
+The probe runs in the background, because the failure that asked for it was recorded on a
+request path. Until it answers, the sessions already on the instance stay there and new ones
+go elsewhere if they can. One probe answers for every failure that arrives in the meantime.
+
+Reports of any other kind quarantine directly. A captcha or a 403 came back *through* the
+exit, so a probe that gets through as well would prove nothing. That also marks the limit of
+the check: an exit that reaches `PROBE_TARGET` but not the sites you want keeps its place
+until a client reports it, it reaches `EXIT_TTL`, or an operator rotates it.
 
 ## The remediation ladder
 

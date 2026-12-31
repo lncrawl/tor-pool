@@ -456,15 +456,14 @@ func TestHTTPTargetDefaultsAndLiterals(t *testing.T) {
 	cases := map[string]struct {
 		method, url, host string
 		want              string
-		atyp              byte
 	}{
-		"plain http":     {http.MethodGet, "http://example.com/x", "example.com", "example.com:80", atypDomain},
-		"explicit port":  {http.MethodGet, "http://example.com:8080/x", "example.com:8080", "example.com:8080", atypDomain},
-		"connect":        {http.MethodConnect, "example.com:443", "example.com:443", "example.com:443", atypDomain},
-		"connect bare":   {http.MethodConnect, "example.com", "example.com", "example.com:443", atypDomain},
-		"ipv4 literal":   {http.MethodGet, "http://1.2.3.4/x", "1.2.3.4", "1.2.3.4:80", atypIPv4},
-		"ipv6 literal":   {http.MethodGet, "http://[::1]/x", "[::1]", "[::1]:80", atypIPv6},
-		"https absolute": {http.MethodGet, "https://example.com/x", "example.com", "example.com:443", atypDomain},
+		"plain http":     {http.MethodGet, "http://example.com/x", "example.com", "example.com:80"},
+		"explicit port":  {http.MethodGet, "http://example.com:8080/x", "example.com:8080", "example.com:8080"},
+		"connect":        {http.MethodConnect, "example.com:443", "example.com:443", "example.com:443"},
+		"connect bare":   {http.MethodConnect, "example.com", "example.com", "example.com:443"},
+		"ipv4 literal":   {http.MethodGet, "http://1.2.3.4/x", "1.2.3.4", "1.2.3.4:80"},
+		"ipv6 literal":   {http.MethodGet, "http://[::1]/x", "[::1]", "[::1]:80"},
+		"https absolute": {http.MethodGet, "https://example.com/x", "example.com", "example.com:443"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -479,9 +478,6 @@ func TestHTTPTargetDefaultsAndLiterals(t *testing.T) {
 			}
 			if got.String() != tc.want {
 				t.Errorf("target = %q, want %q", got.String(), tc.want)
-			}
-			if got.atyp != tc.atyp {
-				t.Errorf("atyp = %#x, want %#x", got.atyp, tc.atyp)
 			}
 		})
 	}
