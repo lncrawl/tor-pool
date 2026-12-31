@@ -29,6 +29,11 @@ import (
 // Failures to connect do not decide on their own while probing is on. The
 // destination may be what is broken, so a probe settles it: see suspect.
 func (p *Pool) RecordFailure(instance int, source FailureSource, kind FailureKind, reason string) {
+	p.recordFailure(instance, source, kind, "", reason)
+}
+
+// recordFailure is RecordFailure for a report that may name the site it is about.
+func (p *Pool) recordFailure(instance int, source FailureSource, kind FailureKind, site, reason string) {
 	now := time.Now()
 	if p.rotationWindow(instance, now) {
 		p.log.Debug("failure during rotation is not scored",
@@ -37,10 +42,16 @@ func (p *Pool) RecordFailure(instance int, source FailureSource, kind FailureKin
 	}
 
 	policy := p.policy()
-	if !p.healthFor(instance).recordFailure(source, kind, now, policy) {
+	var enough bool
+	if exit := p.refusedExit(instance, kind, site); exit != "" {
+		enough = p.recordRefusal(instance, source, kind, site, exit, now)
+	} else {
+		enough = p.healthFor(instance).recordFailure(source, kind, now, policy)
+	}
+	if !enough {
 		return
 	}
-	detail := failureDetail(source, kind, reason)
+	detail := failureDetail(source, kind, site, reason)
 	if policy.probesFirst(kind) {
 		p.suspect(instance, detail)
 		return
@@ -68,8 +79,11 @@ func (p *Pool) takeOutOfService(instance int, message, detail string) {
 //
 // The reason is free text a caller chose, so it may be empty and it may say
 // nothing the kind does not already say.
-func failureDetail(source FailureSource, kind FailureKind, reason string) string {
+func failureDetail(source FailureSource, kind FailureKind, site, reason string) string {
 	detail := string(source) + " " + string(kind)
+	if site != "" {
+		detail += " on " + site
+	}
 	if reason != "" && reason != string(kind) {
 		detail += ": " + reason
 	}

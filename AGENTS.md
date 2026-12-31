@@ -240,6 +240,15 @@ isn't.
     probe it asks for before a quarantine is started and never waited for. A result belongs to
     one exit identity: `newIdentity` replaces the record, and a probe that outlives its exit
     reports to the old one.
+29. **What one site refuses is remembered for that site, and scored only for its first exit.** A
+    `blocked` or `captcha` report that names a `host` is a burn in `internal/pool/burns.go`. Score
+    every one of them again and a site that refuses all of Tor quarantines the whole pool, for
+    callers it has nothing to do with. Keep burns by exit *IP*, because an instance changes its
+    exit and a relay comes back behind another instance, and only from a confirmed exit, because a
+    guess would keep the site off an address it never saw. Since such refusals no longer replace an
+    exit, `freshExit` is the only thing that helps a site with none left. It is limited in rate and
+    yields to any rotation under way, because other sites pay for each exit it spends. Hosts are
+    untrusted input like session keys: bounded in length and number, and they expire.
 
 ## Skills
 

@@ -448,7 +448,7 @@ func TestReportedKindDecidesWhenAnInstanceIsQuarantined(t *testing.T) {
 				// the instance is the weighted window and nothing else.
 				p.RecordSuccess(0)
 			}
-			if instance, ok := p.ReportFailure("alice", kind, "reported by a test"); !ok || instance != 0 {
+			if instance, ok := p.ReportFailure("alice", kind, "", "reported by a test"); !ok || instance != 0 {
 				t.Fatalf("ReportFailure = (%d, %v), want (0, true)", instance, ok)
 			}
 		}

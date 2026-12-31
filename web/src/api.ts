@@ -76,6 +76,8 @@ export interface Instance {
   // Other instances confirmed to leave through the same IP. Absent when there are
   // none.
   exit_shared_with?: number[];
+  // Sites that have refused this exit lately. Their sessions are kept off it.
+  burnt_sites: number;
   // The relay this instance is locked to, when PIN_EXIT_RELAY is on.
   pinned_exit: string;
   // The exit identity has outlived EXIT_TTL and the instance is queued: it

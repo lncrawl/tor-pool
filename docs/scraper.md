@@ -69,6 +69,11 @@ kind decides how much the report counts for.
 
 `reason` carries the layer's own name for the audit log, or `transport` when there is none.
 
+From the release after 1.22.2, `host` carries the site, in reports and in rotations. The pool
+then keeps that site off an exit it refused and leaves the exit to the others, for every
+`Scraper` that uses the pool. An older `scraper` works with a new pool and the other way round,
+but each refusal then counts against the instance as a whole.
+
 Note the last two rows. A connection error through the proxy is reported as `transport`
 with no layer, because the site never answered — there is nothing to conclude about it,
 and the pool weighs a transport failure differently from a block for exactly that reason.
@@ -88,7 +93,7 @@ traffic until it happens to fail at the transport level. Set
 `TorPoolSpec(report_failures=False)` to opt out.
 
 **What you send decides what happens.** The pool types every report and weighs it: a
-`captcha` retires the exit in the fewest reports, `http_403` in a few more, and a 429
+`captcha` counts for the most, `http_403` for a little less, and a 429
 barely counts because the exit is working and a fresh one arrives to the same rate limit.
 So report a throttle as `rate_limited` (or `429`) rather than as a generic failure — and
 never as a block, which spends a healthy exit. The engine does this for the signals in the

@@ -117,6 +117,10 @@ func (k FailureKind) weight(p healthPolicy) int {
 // whole ladder for an instance that was never broken.
 func (k FailureKind) blamesExit() bool { return k != KindRateLimited }
 
+// refusal reports whether a failure of this kind is a site turning the exit away.
+// The exit works, so another site may well be content with it.
+func (k FailureKind) refusal() bool { return k == KindBlocked || k == KindCaptcha }
+
 // ParseFailureKind types a caller's failure report.
 //
 // The wire field was free text before it was typed, so the aliases matter as
@@ -265,6 +269,27 @@ func (p healthPolicy) quarantineScore() int { return p.MaxInWindow * baselineWei
 // — which is why excluding rate limits from that count matters more than their
 // weight does.
 func (h *health) recordFailure(source FailureSource, kind FailureKind, now time.Time, p healthPolicy) (quarantine bool) {
+	return h.record(source, kind, now, p, false)
+}
+
+// recordRefusal is recordFailure for what one site thinks of the exit.
+//
+// It counts for as much, so several sites that agree still quarantine an instance.
+// Only on probation is it not enough by itself: that asks whether the repair worked,
+// and a site that dislikes the new exit as well says nothing about it.
+func (h *health) recordRefusal(source FailureSource, kind FailureKind, now time.Time, p healthPolicy) (quarantine bool) {
+	return h.record(source, kind, now, p, true)
+}
+
+// count adds a report to the totals and to nothing that is judged by them.
+func (h *health) count(source FailureSource, kind FailureKind) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.bySource[source]++
+	h.byKind[kind]++
+}
+
+func (h *health) record(source FailureSource, kind FailureKind, now time.Time, p healthPolicy, oneSite bool) (quarantine bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -283,10 +308,12 @@ func (h *health) recordFailure(source FailureSource, kind FailureKind, now time.
 		return false
 	}
 
+	enough := h.consecutive >= p.MaxConsecutive || h.scoreLocked() >= p.quarantineScore()
+
 	// On probation a single failure is decisive: the instance was just
 	// remediated and is still failing, so there is nothing to wait for.
 	if h.state == StateProbation {
-		if !kind.blamesExit() {
+		if !kind.blamesExit() || oneSite && !enough {
 			// A rate limit is not evidence the remediation failed. Falling through
 			// would also drop the instance to degraded, which spends a probation it
 			// has not yet earned its way out of — the *next* report would then need
@@ -299,7 +326,6 @@ func (h *health) recordFailure(source FailureSource, kind FailureKind, now time.
 		return true
 	}
 
-	enough := h.consecutive >= p.MaxConsecutive || h.scoreLocked() >= p.quarantineScore()
 	if enough && !p.probesFirst(kind) {
 		h.quarantineLocked(now)
 		return true

@@ -33,6 +33,10 @@ be replaced. On all of them, `PROBE_TARGET` or your own network is down.
 `same exit as #3` means both instances were confirmed to leave through one IP, so the pool
 has fewer identities than instances. Rotate one of them if you need them to differ.
 
+`burnt on 2 sites` means that many sites refused this exit lately. It is not a fault: sessions
+for those sites are kept off it, and all others still use it. If every instance has the tag,
+some site refuses most Tor exits, and rotating by hand will not change its mind.
+
 **Sessions** answers "why does this caller keep failing". Find the key, see which
 instance it is pinned to, cross-reference in Instances.
 
@@ -47,12 +51,14 @@ trigger.
    blocking your whole IP range, or your egress is broken — not the instances. A reason that
    ends in "and a probe failed" means the pool could not reach `PROBE_TARGET` through that
    instance either.
-2. If it was a burst of client-reported failures against one site, your thresholds may
-   be too tight for that target. Raise `QUARANTINE_FAILURES`. Check what the reports said
-   first: a wall of `rate_limited` means your callers are too fast for the target rather
-   than the exits being bad, and if a client is sending `blocked` or `captcha` for what is
-   really a 429, fix the client — a mislabelled rate limit retires a working exit and the
-   next one is throttled just the same.
+2. If it was a burst of client-reported failures against one site, the instances are fine and
+   only that site refuses them. Have the client send `host` with its reports and rotations, and
+   the pool keeps the site off those exits and leaves them in service. `scraper` does this from
+   the release after 1.22.2. If you cannot change the client, raise `QUARANTINE_FAILURES`.
+   Check what the reports said first: a wall of `rate_limited` means your callers are too
+   fast for the target rather than the exits being bad, and if a client is sending `blocked`
+   or `captcha` for what is really a 429, fix the client — a mislabelled rate limit retires
+   a working exit and the next one is throttled just the same.
 3. To force recovery now: `POST /api/instances/{id}/release` on one, and see if traffic
    flows. Release clears its accumulated failures.
 
@@ -61,8 +67,10 @@ be minutes, deliberately.
 
 ## Tuning for an aggressive target
 
-- Lower `QUARANTINE_FAILURES` and `QUARANTINE_CONSECUTIVE` so a burnt exit is retired
-  after fewer blocked requests.
+- Have your client send `host` with its reports and rotations. One report is then enough to
+  keep the site off an exit, and no other site loses it.
+- If it cannot, lower `QUARANTINE_FAILURES` and `QUARANTINE_CONSECUTIVE` so a burnt exit is
+  retired after fewer blocked requests.
 - Raise `POOL_SIZE` so there is somewhere to move to.
 - Make sure your client actually reports blocks, and reports them honestly. Without
   `POST /api/sessions/{key}/failure`, the pool only sees transport errors and a
@@ -186,6 +194,8 @@ From `/metrics`:
 - `torpool_distinct_exits` against `torpool_instances_routable`: how many different exit IPs
   the pool really has. It is lower for a while after a start or a rotation, until each exit
   has been confirmed.
+- `torpool_instance_burnt_sites`: how many sites refuse the exit of each instance. High on all
+  of them means your targets dislike Tor, and more instances will help less than expected.
 
 `/health` and `/metrics` answer without a credential, so a probe needs no configuration.
 

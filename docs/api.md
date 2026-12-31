@@ -168,7 +168,7 @@ while one is running starts nothing and answers `{"rotating": 0, "in_progress": 
   "uptime_secs": 3612, "sessions": 3, "socks_addr": "127.0.0.1:19000",
   "exit_ip": "185.220.101.5", "exit_country": "DE", "exit_nickname": "SomeRelay",
   "retired_exit_ip": "", "exit_confirmed": true, "pinned_exit": "",
-  "rotate_pending": false,
+  "burnt_sites": 0, "rotate_pending": false,
   "probe": { "at": "2026-07-27T21:04:11Z", "ok": true, "latency_ms": 812.4, "consecutive_failures": 0 },
   "health": {
     "state": "healthy", "failures_in_window": 0, "consecutive_failures": 0,
@@ -195,6 +195,10 @@ Treat `false` as "probably this".
 
 `exit_shared_with` lists the other instances confirmed to leave through the same IP, for
 example `[3]`. It is left out when there are none.
+
+`burnt_sites` counts the sites that have refused this exit within `BURN_TTL`. Sessions that
+rotate for one of those sites are kept off it, and all others still use it. See
+[burnt exits](architecture.md#exits-that-one-site-refuses).
 
 `pinned_exit` is the relay the instance is locked to when `PIN_EXIT_RELAY` is on, and empty
 otherwise. While it is set, `exit_ip` is a promise about the next request too.
@@ -265,6 +269,19 @@ curl -XPOST localhost:8080/api/sessions/alice/rotate
 Add `?newnym=true` to also ask the *vacated* instance for a fresh circuit — worth it
 when you believe that exit itself is burnt, not just that you want to move.
 
+Add `?host=example.com` to say which site the session is for. It is then kept off every exit
+that site has refused, whichever session reported it:
+
+```bash
+curl -XPOST 'localhost:8080/api/sessions/alice/rotate?host=example.com'
+# {"session":"alice","instance":4,"exit_ip":"94.142.244.16","exit_confirmed":true,"burnt":false}
+```
+
+`burnt` is `true` when the site has refused every exit there is. The session is moved all the
+same, and the pool gives one of the other instances a new exit, so another rotation a little
+later has somewhere better to go. The field is left out when no `host` was sent, when it is
+not a host name, and when `BURN_TTL` is `0`.
+
 If there is nowhere else to move to — a single-instance pool, or one instance routable —
 the session stays put and its instance is rotated instead, because a rotation that leaves
 the exit IP alone did nothing.
@@ -276,8 +293,9 @@ the exit IP alone did nothing.
 
 ```bash
 curl -XPOST localhost:8080/api/sessions/alice/failure \
-  -H 'content-type: application/json' -d '{"kind":"captcha","reason":"challenge on /search"}'
-# {"session":"alice","instance":4,"kind":"captcha"}
+  -H 'content-type: application/json' \
+  -d '{"kind":"captcha","host":"example.com","reason":"challenge on /search"}'
+# {"session":"alice","instance":4,"kind":"captcha","host":"example.com"}
 ```
 
 The signal that catches soft blocks. The pool relays opaque bytes and cannot see a 403,
@@ -300,6 +318,18 @@ report is typed from when `kind` is absent — the aliases `http_403`, `challeng
 against the older free-text field keep working. Unrecognised text counts as `other` rather
 than being refused, and **a bodyless `POST` is still a valid signal** — it counts as
 `other`, exactly as it always did. The response echoes the `kind` the report was read as.
+
+**Send `host`, the site you were asking for, whenever you know it.** A `blocked` or `captcha`
+report then keeps that site off the exit for `BURN_TTL` while every other site goes on using
+it. It counts against the instance only if this is the first exit the site has refused lately,
+so one strict site cannot quarantine the whole pool. The response echoes the host as the pool
+read it: in lower case and without a port. Something that is not a host name, a URL for
+instance, is ignored, and the report counts as if none had been sent. Other kinds are scored
+the same with or without one.
+
+**A client that sends `host` also has to rotate, and to name the host when it does.** Its
+reports alone no longer take the instance out of service, so a session that stays where it is
+keeps being refused.
 
 Reporting a rate limit as `blocked` is worse than reporting nothing: it retires a working
 exit and takes the rate limit along to the next one.

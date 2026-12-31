@@ -139,6 +139,10 @@ type Config struct {
 	// ProbeTarget is the host:port probes connect to. Nothing is sent to it.
 	ProbeTarget string
 
+	// BurnTTL is how long a site that refused an exit is kept off it. Zero disables
+	// this, and a report then counts the same whichever site it names.
+	BurnTTL time.Duration
+
 	// Tor circuit policy
 	ExitNodes           string
 	ExcludeExitNodes    string
@@ -242,6 +246,11 @@ func Defaults() Config {
 		// Run by the Tor Project for clients to check their circuits against, so it
 		// expects connections from exits and never refuses them for being exits.
 		ProbeTarget: "check.torproject.org:443",
+
+		// Not measured. An address keeps a bad name for hours, and the same few exits
+		// keep coming back, so shorter would spend a request on finding that out
+		// again. Longer would hold on to a verdict that a site may have dropped.
+		BurnTTL: time.Hour,
 
 		// Tor's own default is 10 minutes, which silently breaks the promise
 		// this pool makes: a caller stays pinned to one instance, but that
@@ -394,6 +403,7 @@ func loadFrom(look lookupFunc) (Config, error) {
 	collect(envDuration(look, "MAX_REMEDIATION_BACKOFF", &c.MaxRemediationBackoff))
 	collect(envDuration(look, "PROBE_INTERVAL", &c.ProbeInterval))
 	collect(envString(look, "PROBE_TARGET", &c.ProbeTarget))
+	collect(envDuration(look, "BURN_TTL", &c.BurnTTL))
 
 	collect(envString(look, "TOR_EXIT_NODES", &c.ExitNodes))
 	collect(envString(look, "TOR_EXCLUDE_EXIT_NODES", &c.ExcludeExitNodes))
@@ -507,6 +517,9 @@ func (c *Config) Validate() error {
 	}
 	if _, _, err := c.ProbeAddress(); err != nil && c.ProbeInterval != 0 {
 		errs = append(errs, err)
+	}
+	if c.BurnTTL < 0 {
+		bad("BURN_TTL cannot be negative (0 disables it)")
 	}
 	if c.MaxCircuitDirtiness <= 0 {
 		bad("TOR_MAX_CIRCUIT_DIRTINESS must be positive")

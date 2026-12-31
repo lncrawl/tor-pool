@@ -211,6 +211,41 @@ exit, so a probe that gets through as well would prove nothing. That also marks 
 the check: an exit that reaches `PROBE_TARGET` but not the sites you want keeps its place
 until a client reports it, it reaches `EXIT_TTL`, or an operator rotates it.
 
+### Exits that one site refuses
+
+A captcha or a 403 is the opinion of one site. Scored like any other failure, a site that
+refuses most Tor exits had each of them quarantined in turn, and callers of every other site
+lost instances that worked for them.
+
+So when a `blocked` or `captcha` report names its `host`, the pool remembers the pair of site
+and exit IP for `BURN_TTL`. A rotation that names the same host avoids every exit on that list,
+whichever session put it there. Everything else ignores the list.
+
+The pair holds the exit IP and not the instance. A rotated instance has another exit and may
+serve the site again, and the same relay can come back behind a different instance.
+
+Such a report still counts for as much as before, but **only for the first exit that site has
+refused lately**. A second report about the same exit says nothing new, and a site that refuses
+one exit after another tells more about itself than about any of them. If several sites refuse
+the same exit, their reports add up and the instance is quarantined as before. On probation,
+one site's refusal does not decide: the question there is whether the repair worked, and an
+exit that reached the site did.
+
+When a site has refused every exit, nothing would replace one for it until the first burn
+expires. A rotation for that site then also gives one of the other instances a new exit. This
+happens one at a time and with a pause in between, because a site that refuses all of Tor would
+otherwise use up exits that other sites are content with.
+
+Three limits:
+
+- A burn needs an exit that traffic has confirmed. While the exit is only a guess, the report
+  is scored as if it named no host.
+- Only rotations go by the list. A session is not tied to a site, and the first host it connects
+  to need not be the one that matters, so a new one goes to the instance with the fewest
+  sessions. It can start on an exit that its site has refused.
+- The list is bounded, since callers name the hosts, and the oldest burn makes room for a new
+  one. It is in memory, and a restart forgets it.
+
 ## The remediation ladder
 
 ```

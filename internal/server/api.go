@@ -298,6 +298,9 @@ type InstanceView struct {
 	// Tor picks relays for each instance alone, so nothing prevents it, and the pool
 	// then offers fewer identities than it has instances.
 	ExitSharedWith []int `json:"exit_shared_with,omitempty"`
+	// BurntSites is how many sites have refused this exit within BURN_TTL. Their
+	// sessions are kept off it, and all others still use it.
+	BurntSites int `json:"burnt_sites"`
 	// PinnedExit is the relay this instance is locked to, when PIN_EXIT_RELAY is
 	// on. Empty means tor is choosing exits for itself.
 	PinnedExit string `json:"pinned_exit"`
@@ -340,6 +343,7 @@ func (s *Server) instanceViews() []InstanceView {
 			ExitNick:      node.Nickname,
 			RetiredExitIP: inst.RetiredExit().Address,
 			ExitConfirmed: inst.ExitConfirmed(),
+			BurntSites:    s.pool.SitesRefusing(node.Address),
 			PinnedExit:    inst.PinnedExit(),
 			RotatePending: pending[id],
 			Health:        health[id],
@@ -495,13 +499,14 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 	// "true", and silently ignoring them made rotation look like it had no
 	// newnym option at all.
 	newnym, _ := strconv.ParseBool(r.URL.Query().Get("newnym"))
+	site := s.pool.Site(r.URL.Query().Get("host"))
 
-	inst, err := s.pool.RotateSession(key, newnym)
+	inst, err := s.pool.RotateSession(key, newnym, site)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, map[string]any{
+	view := map[string]any{
 		"session":  key,
 		"instance": inst.Index(),
 		// Whatever the instance last confirmed. Deliberately not re-read here:
@@ -511,7 +516,13 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 		// moved to another.
 		"exit_ip":        inst.ExitNode().Address,
 		"exit_confirmed": inst.ExitConfirmed(),
-	})
+	}
+	if site != "" {
+		// Only where the pool went by the host, so that a client can tell this pool
+		// from an older one, which ignores it.
+		view["burnt"] = s.pool.Burnt(site, inst)
+	}
+	writeJSON(w, view)
 }
 
 // handleSessionFailure records a failure a caller observed, typed by what it
@@ -524,6 +535,7 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 //
 // Every shape of report is accepted, in this order of preference:
 //
+//	{"kind": "captcha", "host": "example.com"}                typed, for one site
 //	{"kind": "captcha", "reason": "cf challenge on /search"}  typed, with detail
 //	{"reason": "http_403"}                                    classified from text
 //	(no body at all)                                          counted as "other"
@@ -541,6 +553,9 @@ func (s *Server) handleSessionFailure(w http.ResponseWriter, r *http.Request) {
 		// typed from when Kind is absent — it was the only field before kinds
 		// existed, and every deployed caller sends it.
 		Reason string `json:"reason"`
+		// Host is the site the caller was asking for. Optional like the rest, and
+		// ignored if it is not a host.
+		Host string `json:"host"`
 	}
 	// Bounded, and a report cut short by the bound decodes to nothing and is
 	// counted as "other", the same as a body that was never valid.
@@ -557,7 +572,8 @@ func (s *Server) handleSessionFailure(w http.ResponseWriter, r *http.Request) {
 		reason = reason[:maxFailureReason]
 	}
 
-	instance, ok := s.pool.ReportFailure(key, kind, reason)
+	site := s.pool.Site(body.Host)
+	instance, ok := s.pool.ReportFailure(key, kind, site, reason)
 	if !ok {
 		// There is genuinely nothing to attribute to: without the session's
 		// assignment the instance that carried the request is unknown, and blaming
@@ -571,8 +587,13 @@ func (s *Server) handleSessionFailure(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The kind is echoed back because a caller has no other way to see how its
-	// text was read, and how much the report counted for depends entirely on it.
-	writeJSON(w, map[string]any{"session": key, "instance": instance, "kind": kind})
+	// text was read, and how much the report counted for depends entirely on it. The
+	// host is echoed for the same reason, as the pool understood it.
+	view := map[string]any{"session": key, "instance": instance, "kind": kind}
+	if site != "" {
+		view["host"] = site
+	}
+	writeJSON(w, view)
 }
 
 // classifyFailure types a report from the two fields a caller may send.

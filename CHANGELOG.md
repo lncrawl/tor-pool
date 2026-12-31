@@ -11,6 +11,8 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 - **Idle instances are probed.** After `PROBE_INTERVAL` without traffic, 5 minutes by default, the pool opens a connection through an instance to `PROBE_TARGET` and closes it again without sending anything. That confirms the exit IP, which used to stay unknown until the first request, and a dead exit is replaced before a caller meets it. If no other instance reaches the target either, none is blamed. **This is the first traffic the pool makes on its own**, to `check.torproject.org:443` unless you change it. Set `PROBE_INTERVAL=0` to turn it off.
 - **Instances that share an exit IP are reported** as `exit_shared_with` in the API, in the dashboard, and through the `torpool_distinct_exits` metric.
 - **`probe` in each instance's API answer**, with `torpool_instance_probe_success` and `torpool_instance_probe_latency_ms`.
+- **An exit that one site refuses stays in service for the others.** Send `host` with a `blocked` or `captcha` report, and with the rotation as `?host=`. The pool then keeps that site off the exit for `BURN_TTL`, 1 hour by default, where one strict site used to quarantine every instance. If a site has refused every exit, the pool gives one instance a new one. **A client that sends `host` has to rotate too**, since its reports alone no longer take the instance out of service. `scraper` does both from the release after 1.22.2. Set `BURN_TTL=0` to turn it off.
+- **`burnt_sites` in each instance's API answer**, with a tag in the dashboard and `torpool_instance_burnt_sites`.
 
 ### Changed
 

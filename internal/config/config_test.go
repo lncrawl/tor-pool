@@ -139,6 +139,20 @@ func TestExitTTLZeroIsValidAndDisablesTheSchedule(t *testing.T) {
 	}
 }
 
+func TestBurnTTLZeroIsValidAndTurnsBurnsOff(t *testing.T) {
+	c, err := loadFrom(env(map[string]string{"BURN_TTL": "0"}))
+	if err != nil {
+		t.Fatalf("loadFrom: %v", err)
+	}
+	if c.BurnTTL != 0 {
+		t.Errorf("BurnTTL = %s, want 0", c.BurnTTL)
+	}
+
+	if _, err := loadFrom(env(map[string]string{"BURN_TTL": "-1h"})); err == nil || !strings.Contains(err.Error(), "BURN_TTL") {
+		t.Errorf("a negative BURN_TTL gave %v, want an error naming it", err)
+	}
+}
+
 func TestProbeSettings(t *testing.T) {
 	for name, tc := range map[string]struct {
 		interval, target string

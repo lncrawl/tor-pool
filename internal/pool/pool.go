@@ -93,6 +93,7 @@ type Pool struct {
 	cfg      *config.Config
 	fleet    *tor.Fleet
 	sessions *sessions
+	burns    *burns
 	log      *slog.Logger
 
 	stats  *stats.Collector
@@ -111,6 +112,10 @@ type Pool struct {
 	// and would otherwise be started again by every click while it ran.
 	sweeping bool
 
+	// lastFreshExit is when an instance was last rotated for a site that had refused
+	// every exit.
+	lastFreshExit time.Time
+
 	// resizing serialises resizes. Each works out how many instances to add or
 	// retire from the size it finds, so two at once overshoot.
 	resizing sync.Mutex
@@ -122,6 +127,7 @@ func New(cfg *config.Config, fleet *tor.Fleet, log *slog.Logger) *Pool {
 		cfg:      cfg,
 		fleet:    fleet,
 		sessions: newSessions(cfg.SessionTTL, cfg.MaxSessions),
+		burns:    newBurns(cfg.BurnTTL, maxBurns),
 		log:      log,
 		stats:    stats.NewCollector(cfg.HistoryResolution, cfg.HistoryWindow),
 		events:   stats.NewEventLog(eventLogSize),
@@ -308,7 +314,7 @@ func (p *Pool) Route(key string) (*tor.Instance, error) {
 			}
 		}
 
-		inst, err := p.choose(avoid)
+		inst, err := p.choose(avoid, "")
 		if err != nil {
 			return nil, err
 		}
@@ -325,19 +331,23 @@ func (p *Pool) Route(key string) (*tor.Instance, error) {
 	}
 }
 
-// choose picks the least loaded healthy instance, avoiding exclude when it can.
-func (p *Pool) choose(exclude int) (*tor.Instance, error) {
-	inst := pick(p.preferSettled(p.readyInstances()), p.sessions.countByInstance(), exclude)
+// choose picks the least loaded healthy instance, avoiding exclude when it can, and
+// the exits that site has refused if one is named.
+func (p *Pool) choose(exclude int, site string) (*tor.Instance, error) {
+	candidates := p.preferSettled(p.readyInstances())
+	if fresh := p.notBurnt(site, candidates, exclude); len(fresh) > 0 {
+		candidates = fresh
+	}
+	inst := pick(candidates, p.sessions.countByInstance(), exclude)
 	if inst == nil {
 		return nil, ErrNoInstance
 	}
 	return inst, nil
 }
 
-// assign moves key to the least loaded healthy instance, avoiding exclude when it
-// can.
-func (p *Pool) assign(key string, now time.Time, exclude int) (*tor.Instance, error) {
-	inst, err := p.choose(exclude)
+// assign moves key to the instance choose picks.
+func (p *Pool) assign(key string, now time.Time, exclude int, site string) (*tor.Instance, error) {
+	inst, err := p.choose(exclude, site)
 	if err != nil {
 		return nil, err
 	}
@@ -374,10 +384,15 @@ func (p *Pool) Events() *stats.EventLog { return p.events }
 // instance costs nothing. newnym additionally asks the vacated instance for a
 // fresh circuit, which is the slow path and only worth it when the caller
 // believes that exit itself is burnt.
-func (p *Pool) RotateSession(key string, newnym bool) (*tor.Instance, error) {
+//
+// site is what the caller is going to, as Site returns it, or empty. The session is
+// then kept off the exits that site has refused. If it has refused all of them, the
+// session goes to one of those and another instance is given a new exit, so that the
+// next rotation has somewhere better to go. Burnt says which of the two it was.
+func (p *Pool) RotateSession(key string, newnym bool, site string) (*tor.Instance, error) {
 	previous := p.sessions.instanceOf(key)
 
-	inst, err := p.assign(key, time.Now(), previous)
+	inst, err := p.assign(key, time.Now(), previous, site)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +413,10 @@ func (p *Pool) RotateSession(key string, newnym bool) (*tor.Instance, error) {
 		}
 	}
 
+	if p.Burnt(site, inst) {
+		p.freshExit(site, inst.Index())
+	}
+
 	p.log.Info("session rotated", "session", key,
 		"from_instance", previous, "to_instance", inst.Index(),
 		"newnym", newnym, "same_instance", stayedPut)
@@ -411,15 +430,16 @@ func (p *Pool) RotateSession(key string, newnym bool) (*tor.Instance, error) {
 // This is the only signal that catches soft blocks: a 403, a 429 or a captcha
 // is invisible to the balancer because it is inside an HTTPS tunnel. The kind is
 // what the pool acts on; reason is the caller's own free text, kept for the
-// audit log and never parsed here.
-func (p *Pool) ReportFailure(key string, kind FailureKind, reason string) (instance int, ok bool) {
+// audit log and never parsed here. site is what the caller was asking for, as Site
+// returns it, or empty.
+func (p *Pool) ReportFailure(key string, kind FailureKind, site, reason string) (instance int, ok bool) {
 	instance, ok = p.sessions.recordFailure(key)
 	if !ok {
 		return 0, false
 	}
 	p.log.Info("client reported failure",
-		"session", key, "instance", instance, "kind", kind, "reason", reason)
-	p.RecordFailure(instance, SourceClient, kind, reason)
+		"session", key, "instance", instance, "kind", kind, "site", site, "reason", reason)
+	p.recordFailure(instance, SourceClient, kind, site, reason)
 	return instance, true
 }
 
@@ -544,7 +564,7 @@ func (p *Pool) divertSessions(instance int) int {
 
 	var moved int
 	for _, key := range p.sessions.keysOn(instance) {
-		inst, err := p.choose(instance)
+		inst, err := p.choose(instance, "")
 		if err != nil || inst.Index() == instance {
 			// Nothing else can take it. Leaving the pinning alone beats dropping
 			// it: the instance is losing its exit, not its ability to serve.

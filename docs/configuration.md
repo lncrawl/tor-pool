@@ -231,13 +231,24 @@ Failed *connections* go through one more step. A dial that times out says as muc
 destination as about the exit, so before they quarantine an instance the pool opens a
 connection of its own through it. If that works, the failures are dropped and the instance
 stays in service. Reports of a captcha or a block are acted on at once, because those came
-back through the exit. See the next section.
+back through the exit. See [Probing](#probing).
 
 `ESCALATION_WINDOW` is how long a remediation is remembered. Fail again inside it and
 the ladder escalates; fail long after and it starts again at the cheapest rung.
 
 `REMEDIATION_BACKOFF` and `MAX_REMEDIATION_BACKOFF` bound the delay on the last rung, so
 a permanently broken instance stops consuming restarts.
+
+## Exits a site has refused
+
+`BURN_TTL` is how long the pool remembers that a site refused an exit. It applies when a client
+[names the site](api.md#post-apisessionskeyfailure) in a `blocked` or `captcha` report. The site
+is then kept off that exit, other sites go on using it, and the instance stays in service.
+
+Shorten it if your target forgives quickly, or if the dashboard shows most exits as burnt for
+sites that would accept them again. Lengthen it if clients keep being sent back to exits that
+are still refused. `BURN_TTL=0` turns it off, and every report counts against the instance
+whichever site it names.
 
 ## Probing
 

@@ -32,8 +32,16 @@ const (
 	ExitAtOnce = "FakeExitAtOnce 1"
 )
 
-// exitFingerprint is the relay every fake circuit leaves through.
-const exitFingerprint = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+// OwnExit gives each fake an exit relay of its own, and another one after every
+// NEWNYM. Without it all of them leave through the same relay for good.
+const OwnExit = "FakeOwnExit 1"
+
+// exitFingerprint is the relay every fake circuit leaves through, and exitAddress
+// where it is.
+const (
+	exitFingerprint = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+	exitAddress     = "192.0.2.1"
+)
 
 // deadExit is the file that says a fake's current exit reaches nothing.
 const deadExit = "dead-exit"
@@ -111,6 +119,10 @@ func run(torrc string) error {
 		return err
 	}
 	f := &fake{dir: dir, stalled: stalled, refuseNewnym: has(RefuseNewnym)}
+	if has(OwnExit) {
+		// No two fakes that run at once have a port in common.
+		f.ownExit = control.Addr().(*net.TCPAddr).Port
+	}
 	go serve(socks, f.echo)
 	go serve(control, f.command)
 
@@ -124,8 +136,21 @@ func run(torrc string) error {
 type fake struct {
 	dir                   string
 	stalled, refuseNewnym bool
+	// ownExit tells this fake's exits from another's, or is 0 under a shared one.
+	ownExit int
+	newnyms atomic.Int64
 	// streams counts the connections open right now, for stream-status.
 	streams atomic.Int64
+}
+
+// exit is the relay new streams leave through.
+func (f *fake) exit() (fingerprint, address string) {
+	if f.ownExit == 0 {
+		return exitFingerprint, exitAddress
+	}
+	n := f.newnyms.Load()
+	return fmt.Sprintf("%040X", int64(f.ownExit)<<8|n&0xff),
+		fmt.Sprintf("10.%d.%d.%d", f.ownExit>>8, f.ownExit&0xff, n&0xff)
 }
 
 func serve(ln net.Listener, handle func(net.Conn)) {
@@ -186,6 +211,7 @@ func (f *fake) command(conn net.Conn) {
 			reply = "551 told to refuse\r\n"
 		case argument == "NEWNYM":
 			_ = os.Remove(filepath.Join(f.dir, deadExit))
+			f.newnyms.Add(1)
 		}
 		if _, err := io.WriteString(conn, reply); err != nil {
 			return
@@ -194,6 +220,7 @@ func (f *fake) command(conn net.Conn) {
 }
 
 func (f *fake) info(key string) string {
+	fingerprint, address := f.exit()
 	switch {
 	case key == "status/bootstrap-phase":
 		progress := 100
@@ -204,11 +231,11 @@ func (f *fake) info(key string) string {
 	case key == "circuit-status":
 		created := time.Now().UTC().Format("2006-01-02T15:04:05.000000")
 		return fmt.Sprintf("250+%s=\r\n1 BUILT $AAAA~g,$BBBB~m,$%s~e PURPOSE=GENERAL TIME_CREATED=%s\r\n.\r\n250 OK\r\n",
-			key, exitFingerprint, created)
+			key, fingerprint, created)
 	case key == "stream-status" && f.streams.Load() > 0:
 		return fmt.Sprintf("250-%s=1 SUCCEEDED 1 example.com:443\r\n250 OK\r\n", key)
 	case strings.HasPrefix(key, "ns/id/"):
-		return fmt.Sprintf("250+%s=\r\nr exit id digest 2026-01-01 00:00:00 192.0.2.1 9001 0\r\n.\r\n250 OK\r\n", key)
+		return fmt.Sprintf("250+%s=\r\nr exit id digest 2026-01-01 00:00:00 %s 9001 0\r\n.\r\n250 OK\r\n", key, address)
 	default:
 		return fmt.Sprintf("250-%s=\r\n250 OK\r\n", key)
 	}

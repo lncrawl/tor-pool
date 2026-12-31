@@ -120,8 +120,8 @@ with httpx.Client(proxy=f"socks5h://my-session:{token}@127.0.0.1:9250") as clien
     r = client.get("https://example.com")
 
 if r.status_code == 403:
-    httpx.post(f"{api}/failure", headers=auth, json={"kind": "blocked"})  # tell the pool
-    httpx.post(f"{api}/rotate", headers=auth)                             # and move on
+    httpx.post(f"{api}/failure", headers=auth, json={"kind": "blocked", "host": "example.com"})
+    httpx.post(f"{api}/rotate", headers=auth, params={"host": "example.com"})
 ```
 
 Three things to get right:
@@ -129,9 +129,9 @@ Three things to get right:
 - **Open a new connection after rotating.** A connection keeps its exit for its whole life,
   so a client that reuses an old one looks as if the rotation did nothing.
 - **Use `socks5h`, not `socks5`**, so that names are resolved inside Tor.
-- **Report blocks by kind.** Two `captcha` reports are enough to retire an exit, while
-  `rate_limited` barely counts, because the exit still works. See
-  [failure reports](docs/api.md#post-apisessionskeyfailure).
+- **Report blocks by kind, and say which site it was.** The pool then keeps that site off the
+  exit and lets every other site go on using it. `rate_limited` barely counts, because the exit
+  still works. See [failure reports](docs/api.md#post-apisessionskeyfailure).
 
 A caller that sends a token but no session key is pinned by its IP address, which
 `DEFAULT_SESSION` changes. For a browser, which cannot send proxy credentials at all, see
@@ -200,6 +200,10 @@ are restarted separately.
 has used for a while, so a dead exit is replaced before a caller meets it. The same test runs
 before failed connections quarantine an instance, because the site may be what is down.
 
+**One site's block stays with that site.** When a client says which site refused it, sessions
+for that site avoid the exit for `BURN_TTL` and all others keep it. The instance is quarantined
+only if several sites agree.
+
 **Old exits are retired too.** An instance that has held one exit for `EXIT_TTL` gets a new
 circuit, but only once no session is using it.
 
@@ -220,6 +224,7 @@ Everything is an environment variable. The common ones:
 | `EXIT_TTL` | 3h | Replace an unused instance's exit after this long; `0` turns it off |
 | `PIN_EXIT_RELAY` | `false` | Lock each instance to one exit relay |
 | `PROBE_INTERVAL` | 5m | Test an instance that has been idle this long; `0` turns it off |
+| `BURN_TTL` | 1h | Keep a site off an exit it refused for this long; `0` turns it off |
 | `QUARANTINE_FAILURES` | 5 | Unexplained failures within `FAILURE_WINDOW` before quarantine |
 | `TOR_EXIT_NODES` | — | Restrict exits, for example `{us},{ca}` |
 

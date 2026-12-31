@@ -74,6 +74,10 @@ services:
       PROBE_INTERVAL: '${PROBE_INTERVAL:-5m}'
       PROBE_TARGET: '${PROBE_TARGET:-check.torproject.org:443}'
 
+      # Keep a site off an exit it has refused for this long. Other sites still use
+      # it. 0 turns this off.
+      BURN_TTL: '${BURN_TTL:-1h}'
+
       LOG_LEVEL: '${LOG_LEVEL:-info}'
 
     ports:

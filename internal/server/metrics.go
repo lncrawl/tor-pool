@@ -145,6 +145,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		"Different exit IPs that traffic or a probe has confirmed across the pool.")
 	fmt.Fprintf(&b, "torpool_distinct_exits %d\n", len(exits))
 
+	metric(&b, "torpool_instance_burnt_sites", "gauge",
+		"Sites that have refused the current exit of each instance within BURN_TTL.")
+	for i := range instances {
+		inst := &instances[i]
+		fmt.Fprintf(&b, "torpool_instance_burnt_sites{instance=\"%d\"} %d\n", inst.ID, inst.BurntSites)
+	}
+
 	// Both probe series start with the first probe of an exit. A 0 before that would
 	// read as a failure.
 	metric(&b, "torpool_instance_probe_success", "gauge",

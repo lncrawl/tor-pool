@@ -159,8 +159,20 @@ export function Instances() {
                   same exit as {r.exit_shared_with.map((id) => `#${id}`).join(', ')}
                 </Tag>
               )}
+              {r.burnt_sites > 0 && (
+                <Tag style={{ marginTop: 2 }}>
+                  burnt on {r.burnt_sites} {r.burnt_sites === 1 ? 'site' : 'sites'}
+                </Tag>
+              )}
             </Space>
           );
+          if (r.exit_confirmed && r.burnt_sites > 0) {
+            return (
+              <Tooltip title="Clients reported a block or a captcha for this exit. Sessions for those sites are kept off it, and it still serves all others.">
+                {cell}
+              </Tooltip>
+            );
+          }
           if (r.exit_confirmed) {
             return r.pinned_exit ? (
               <Tooltip title="Traffic has left through this relay, and the instance is pinned to it.">
