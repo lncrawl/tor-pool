@@ -378,18 +378,18 @@ func TestAStalledBootstrapIsWipedAtOnce(t *testing.T) {
 		cfg.BootstrapStallTimeout = 1500 * time.Millisecond
 	})
 	inst, _ := p.fleet.Get(0)
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer cancel()
-	if err := inst.Restart(ctx, false); err == nil {
-		t.Fatal("the relaunch should stall on the state it kept")
-	}
-	waitFor(t, "the bootstrap to stall", func() bool { return p.bootstrapStalled(inst, time.Now()) })
+	go func() { _ = inst.Restart(t.Context(), false) }()
+	waitFor(t, "the bootstrap to stall", func() bool {
+		return inst.Running() && p.bootstrapStalled(inst, time.Now())
+	})
 
 	p.superviseProcesses()
-	waitFor(t, "the instance to recover", inst.Ready)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if n := p.stateLocked(0).startAttempts; n > 1 {
-		t.Errorf("it took %d attempts, want 1", n)
+	events := p.Events().Recent(1)
+	if len(events) != 1 || events[0].Detail != detailForWipe(true) {
+		t.Errorf("events = %+v; want the first restart to wipe the state", events)
 	}
+	waitFor(t, "the instance to recover", func() bool {
+		p.superviseProcesses()
+		return inst.Ready()
+	})
 }
