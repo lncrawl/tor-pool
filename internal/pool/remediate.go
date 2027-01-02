@@ -242,6 +242,7 @@ func (p *Pool) superviseProcesses() {
 	now := time.Now()
 	for _, inst := range p.fleet.Instances() {
 		var reason string
+		var stalled bool
 		switch {
 		case inst.Running() && inst.Ready():
 			continue
@@ -250,6 +251,7 @@ func (p *Pool) superviseProcesses() {
 		case p.bootstrapStalled(inst, now):
 			pct, _ := inst.BootstrapProgress()
 			reason = fmt.Sprintf("bootstrap stalled at %d%%", pct)
+			stalled = true
 		case inst.Running() && !inst.Starting():
 			// A launch that was given up on. The process lives, but nothing is left
 			// waiting for it to become ready.
@@ -259,7 +261,7 @@ func (p *Pool) superviseProcesses() {
 			continue
 		}
 
-		p.restartUnhealthy(inst, reason)
+		p.restartUnhealthy(inst, reason, stalled)
 	}
 }
 
@@ -277,9 +279,9 @@ func (p *Pool) bootstrapStalled(inst *tor.Instance, now time.Time) bool {
 	return now.Sub(since) > timeout
 }
 
-// restartUnhealthy relaunches an instance in the background, wiping its state
-// only once keeping it has already been tried.
-func (p *Pool) restartUnhealthy(inst *tor.Instance, reason string) {
+// restartUnhealthy relaunches an instance in the background, wiping its state if
+// its bootstrap stalled or if keeping it has already been tried.
+func (p *Pool) restartUnhealthy(inst *tor.Instance, reason string, stalled bool) {
 	index := inst.Index()
 
 	ctx, _, finish, ok := p.beginJob(index)
@@ -293,12 +295,13 @@ func (p *Pool) restartUnhealthy(inst *tor.Instance, reason string) {
 	attempt := st.startAttempts
 	p.mu.Unlock()
 
-	// The first attempt keeps the state directory: the process died unexpectedly
-	// rather than being judged bad, so its guards and cached consensus are still
-	// worth reusing for a faster restart. Once that has failed, they are the most
-	// likely thing wrong with it — a stalled bootstrap is usually a poisoned
-	// cached consensus.
-	wipe := attempt > 1
+	// The first attempt keeps the state directory of a process that died: it was
+	// not judged bad, so its guards and cached consensus are still worth reusing
+	// for a faster restart. A bootstrap that stalled has already tried them, and
+	// they are the most likely thing wrong with it. Keeping them once more took
+	// longer than a healthcheck waits, so the container was restarted before the
+	// wipe, and the pool stayed down for good.
+	wipe := stalled || attempt > 1
 
 	p.log.Warn("restarting instance", "instance", index, "reason", reason,
 		"attempt", attempt, "wiped", wipe)
@@ -517,21 +520,12 @@ func (p *Pool) RestartInstance(instance int, wipe bool) error {
 func (p *Pool) RotateAll() (queued int, alreadyRunning bool) {
 	instances := p.fleet.Instances()
 
-	p.mu.Lock()
-	if p.sweeping {
-		p.mu.Unlock()
+	if !p.beginSweep() {
 		return 0, true
 	}
-	p.sweeping = true
-	p.mu.Unlock()
-
 	ctx := p.poolCtx()
 	go func() {
-		defer func() {
-			p.mu.Lock()
-			p.sweeping = false
-			p.mu.Unlock()
-		}()
+		defer p.endSweep()
 
 		for _, inst := range instances {
 			if ctx.Err() != nil {
@@ -552,6 +546,94 @@ func (p *Pool) RotateAll() (queued int, alreadyRunning bool) {
 		p.log.Info("pool-wide rotation finished", "instances", len(instances))
 	}()
 	return len(instances), false
+}
+
+// beginSweep claims the pool for a pool-wide action, unless one already has it.
+func (p *Pool) beginSweep() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sweeping {
+		return false
+	}
+	p.sweeping = true
+	return true
+}
+
+func (p *Pool) endSweep() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sweeping = false
+}
+
+// RestartAll restarts every instance and returns straight away, with the same
+// answer as RotateAll.
+//
+// Instances that take no traffic go first and together, as nobody is waiting for
+// them and a pool that is down should not recover one bootstrap at a time. The
+// others follow one by one, so that the pool keeps serving.
+func (p *Pool) RestartAll(wipe bool) (queued int, alreadyRunning bool) {
+	if !p.beginSweep() {
+		return 0, true
+	}
+	now := time.Now()
+	var down, serving []int
+	for _, inst := range p.fleet.Instances() {
+		if routable, _ := p.condition(inst, now); routable {
+			serving = append(serving, inst.Index())
+		} else {
+			down = append(down, inst.Index())
+		}
+	}
+
+	go func() {
+		defer p.endSweep()
+		p.restartTogether(down, wipe)
+		for _, index := range serving {
+			if p.poolCtx().Err() != nil {
+				return
+			}
+			if err := p.restartInSweep(index, wipe); err != nil {
+				// What stopped this one would stop the next, and those still serve.
+				p.log.Warn("pool-wide restart stopped, the other instances keep serving",
+					"instance", index, "error", err)
+				return
+			}
+		}
+		p.log.Info("pool-wide restart finished", "instances", len(down)+len(serving))
+	}()
+	return len(down) + len(serving), false
+}
+
+// restartTogether restarts instances at once, staggered like at boot, and waits
+// for all of them.
+func (p *Pool) restartTogether(instances []int, wipe bool) {
+	ctx := p.poolCtx()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for n, index := range instances {
+		if n > 0 && p.cfg.SpawnStagger > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(p.cfg.SpawnStagger):
+			}
+		}
+		wg.Go(func() {
+			if err := p.restartInSweep(index, wipe); err != nil && ctx.Err() == nil {
+				p.log.Warn("restart failed", "instance", index, "error", err)
+			}
+		})
+	}
+}
+
+// restartInSweep is RestartInstance for a sweep, which an instance that was retired
+// or taken over by an operator meanwhile does not fail.
+func (p *Pool) restartInSweep(instance int, wipe bool) error {
+	err := p.RestartInstance(instance, wipe)
+	if errors.Is(err, ErrNoSuchInstance) || errors.Is(err, ErrSuperseded) {
+		return nil
+	}
+	return err
 }
 
 // Resize grows or shrinks the pool at runtime.

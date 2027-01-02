@@ -300,3 +300,96 @@ func BenchmarkDivertSessions(b *testing.B) {
 		n++
 	}
 }
+
+func TestRestartAllBringsBackAPoolThatIsDown(t *testing.T) {
+	t.Parallel()
+	p := newFakePool(t, 3, nil)
+	before := map[int]int{}
+	for _, inst := range p.fleet.Instances() {
+		before[inst.Index()] = inst.Pid()
+		p.healthFor(inst.Index()).quarantine(time.Now())
+	}
+	if p.RoutableCount() != 0 {
+		t.Fatal("the pool should be down")
+	}
+
+	if queued, running := p.RestartAll(true); queued != 3 || running {
+		t.Errorf("RestartAll = %d, %v; want 3, false", queued, running)
+	}
+	if queued, running := p.RestartAll(true); queued != 0 || !running {
+		t.Errorf("a second RestartAll = %d, %v; want 0, true", queued, running)
+	}
+	waitFor(t, "every instance to return", func() bool { return p.RoutableCount() == 3 })
+	for _, inst := range p.fleet.Instances() {
+		if inst.Pid() == before[inst.Index()] {
+			t.Errorf("instance %d was not restarted", inst.Index())
+		}
+	}
+}
+
+func TestRestartAllKeepsAServingPoolServing(t *testing.T) {
+	t.Parallel()
+	p := newFakePool(t, 3, nil)
+	before := map[int]int{}
+	for _, inst := range p.fleet.Instances() {
+		before[inst.Index()] = inst.Pid()
+	}
+
+	p.RestartAll(false)
+	waitFor(t, "the sweep to finish", func() bool {
+		if n := p.RoutableCount(); n < 2 {
+			t.Fatalf("routable = %d; want one instance out at a time", n)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.sweeping
+	})
+	for _, inst := range p.fleet.Instances() {
+		if inst.Pid() == before[inst.Index()] || !inst.Ready() {
+			t.Errorf("instance %d was not restarted", inst.Index())
+		}
+	}
+}
+
+func TestRestartAllStopsWhenAnInstanceDoesNotReturn(t *testing.T) {
+	// Going on would take a working pool down one instance after the other.
+	t.Parallel()
+	p := newFakePool(t, 3, func(cfg *config.Config) {
+		cfg.ExtraTorConfig = tortest.StallWithState
+		cfg.BootstrapStallTimeout = 1500 * time.Millisecond
+	})
+	p.RestartAll(false)
+	waitFor(t, "the sweep to stop", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return !p.sweeping
+	})
+	if n := p.RoutableCount(); n != 2 {
+		t.Errorf("routable = %d; want the other 2 to keep serving", n)
+	}
+}
+
+func TestAStalledBootstrapIsWipedAtOnce(t *testing.T) {
+	// A try that keeps the state stalls again, and a healthcheck restarts the
+	// container before the one that would have wiped it.
+	t.Parallel()
+	p := newFakePool(t, 1, func(cfg *config.Config) {
+		cfg.ExtraTorConfig = tortest.StallWithState
+		cfg.BootstrapStallTimeout = 1500 * time.Millisecond
+	})
+	inst, _ := p.fleet.Get(0)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if err := inst.Restart(ctx, false); err == nil {
+		t.Fatal("the relaunch should stall on the state it kept")
+	}
+	waitFor(t, "the bootstrap to stall", func() bool { return p.bootstrapStalled(inst, time.Now()) })
+
+	p.superviseProcesses()
+	waitFor(t, "the instance to recover", inst.Ready)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n := p.stateLocked(0).startAttempts; n > 1 {
+		t.Errorf("it took %d attempts, want 1", n)
+	}
+}

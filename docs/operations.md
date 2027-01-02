@@ -62,7 +62,8 @@ the volume accordingly. To clear it, stop the container and delete the file.
    or `captcha` for what is really a 429, fix the client — a mislabelled rate limit retires
    a working exit and the next one is throttled just the same.
 3. To force recovery now: `POST /api/instances/{id}/release` on one, and see if traffic
-   flows. Release clears its accumulated failures.
+   flows. Release clears its accumulated failures. If that does not help, **Restart all** on
+   the Instances page starts every tor again from nothing, without restarting the container.
 
 The pool recovers on its own once the ladder finishes — but on the backoff rung that can
 be minutes, deliberately.

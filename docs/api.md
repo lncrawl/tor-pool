@@ -158,6 +158,20 @@ throughout. Returns immediately:
 The sweep outlives the request by roughly Tor's NEWNYM cooldown per instance. Asking again
 while one is running starts nothing and answers `{"rotating": 0, "in_progress": true}`.
 
+### `POST /api/pool/restart`
+
+Restart tor on every instance. Those that take no traffic go first and together, then the
+others **one at a time**, so a pool that serves keeps serving. If one of those does not come
+back, the sweep stops and leaves the rest alone. `?wipe=false` keeps guards and cached
+consensus, like the restart of one instance. Returns immediately:
+
+```json
+{ "restarting": 5, "in_progress": false }
+```
+
+`in_progress` is `true`, and nothing starts, while a restart or a rotation of the pool is
+running.
+
 ## Instances
 
 ### `GET /api/instances` · `GET /api/instances/{id}`

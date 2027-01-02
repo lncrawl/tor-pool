@@ -110,6 +110,7 @@ func (s *Server) routes() []route {
 
 		{method: "GET", path: "/api/pool", need: auth.ScopeAdmin, handler: s.handlePool},
 		{method: "POST", path: "/api/pool/rotate", need: auth.ScopeAdmin, handler: s.handlePoolRotate},
+		{method: "POST", path: "/api/pool/restart", need: auth.ScopeAdmin, handler: s.handlePoolRestart},
 		{method: "POST", path: "/api/pool/resize", need: auth.ScopeAdmin, handler: s.handlePoolResize},
 
 		{method: "GET", path: "/api/instances", need: auth.ScopeAdmin, handler: s.handleInstances},
@@ -256,6 +257,11 @@ func (s *Server) handlePoolRotate(w http.ResponseWriter, _ *http.Request) {
 		// difference between "nothing happened" and "it is already happening".
 		"in_progress": alreadyRunning,
 	})
+}
+
+func (s *Server) handlePoolRestart(w http.ResponseWriter, r *http.Request) {
+	queued, alreadyRunning := s.pool.RestartAll(r.URL.Query().Get("wipe") != "false")
+	writeJSON(w, map[string]any{"restarting": queued, "in_progress": alreadyRunning})
 }
 
 func (s *Server) handlePoolResize(w http.ResponseWriter, r *http.Request) {

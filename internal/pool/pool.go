@@ -108,7 +108,7 @@ type Pool struct {
 	// restart is not abandoned when the request that triggered it goes away.
 	ctx context.Context
 
-	// sweeping guards a pool-wide rotation, which runs one instance at a time
+	// sweeping guards a pool-wide rotation or restart, which runs one instance at a time
 	// and would otherwise be started again by every click while it ran.
 	sweeping bool
 

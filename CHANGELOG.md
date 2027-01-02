@@ -4,6 +4,16 @@ All notable changes are documented here. The format is based on [Keep a Changelo
 
 `ghcr.io/lncrawl/tor-pool:latest` is the newest release below; `:edge` is the tip of `main`. See the [releasing notes](.claude/skills/releasing/SKILL.md) for what each tag means.
 
+## [Unreleased]
+
+### Added
+
+- **All instances can be restarted at once**, with **Restart all** on the Instances page or `POST /api/pool/restart`. Instances that take no traffic restart first and together, so a pool that is down recovers without a restart of the container. The others follow one at a time, and the sweep stops if one does not come back, so the pool keeps serving.
+
+### Fixed
+
+- **A pool whose saved Tor state went bad recovers by itself.** An instance whose start stalls is now wiped at once. The first try used to keep the state, and when the healthcheck restarted the container before the second, every instance stalled at 0% again, for good.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

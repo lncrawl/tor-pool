@@ -387,6 +387,26 @@ export function Instances() {
             >
               <Button size="small">Rotate all</Button>
             </Popconfirm>
+            <Popconfirm
+              title="Restart every instance?"
+              description="Wipes their state. Instances that are down restart first, then the others one at a time."
+              onConfirm={async () => {
+                try {
+                  const { in_progress } = await api.restartAll();
+                  if (in_progress) {
+                    toast.info('A restart or rotation of the pool is already running');
+                  } else {
+                    toast.success('Restarting every instance');
+                  }
+                } catch (err) {
+                  toast.error((err as Error).message);
+                }
+              }}
+            >
+              <Button size="small" danger>
+                Restart all
+              </Button>
+            </Popconfirm>
           </Flex>
         }
       >

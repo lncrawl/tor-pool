@@ -284,6 +284,8 @@ export const api = {
   drainInstance: (id: number) => post(`/api/instances/${id}/drain`),
 
   rotateAll: () => post('/api/pool/rotate'),
+  restartAll: () =>
+    post<{ restarting: number; in_progress: boolean }>('/api/pool/restart'),
   resize: (size: number) => postJSON('/api/pool/resize', { size }),
 
   rotateSession: (key: string, newnym = false) =>
